@@ -43,7 +43,15 @@ ALTER TABLE public.users ENABLE TRIGGER USER;
 SELECT has_function('public', 'kick_shopify_sync_worker', ARRAY[]::text[], 'kick function exists');
 SELECT has_function('public', 'adjust_synced_item_quantity', ARRAY['uuid','integer','text'], 'adjust RPC exists');
 
--- kick never raises with settings unset.
+-- kick never raises with settings unset (set explicitly so shared db state cannot matter).
+SELECT set_config('app.settings.supabase_url', '', TRUE);
+SELECT set_config('app.settings.shopify_sync_cron_secret', '', TRUE);
+SELECT is(has_function_privilege('anon', 'public.kick_shopify_sync_worker()', 'EXECUTE'), FALSE, 'anon cannot execute kick');
+SELECT is(has_function_privilege('authenticated', 'public.kick_shopify_sync_worker()', 'EXECUTE'), FALSE, 'authenticated cannot execute kick');
+SELECT is(has_function_privilege('anon', 'public.items_shopify_quantity_guard()', 'EXECUTE'), FALSE, 'anon cannot execute guard fn');
+SELECT is(has_function_privilege('authenticated', 'public.items_shopify_quantity_guard()', 'EXECUTE'), FALSE, 'authenticated cannot execute guard fn');
+SELECT is(has_function_privilege('anon', 'public.items_shopify_outbox()', 'EXECUTE'), FALSE, 'anon cannot execute outbox fn');
+SELECT is(has_function_privilege('authenticated', 'public.items_shopify_outbox()', 'EXECUTE'), FALSE, 'authenticated cannot execute outbox fn');
 SELECT lives_ok($$SELECT public.kick_shopify_sync_worker()$$, 'kick is a silent no-op without settings');
 
 SET LOCAL ROLE authenticated;
@@ -57,6 +65,8 @@ SELECT lives_ok(format($$UPDATE public.items SET quantity = 3 WHERE id = %L$$, :
   'unsynced Alywillow quantity write succeeds');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'no outbox rows for unsynced items');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'other_item'::uuid), 3, 'other vendor quantity really changed');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'unsynced'::uuid), 3, 'unsynced quantity really changed');
 
 SET LOCAL ROLE authenticated;
 -- Synced item: absolute writes blocked.
@@ -67,11 +77,14 @@ SELECT lives_ok(format($$UPDATE public.items SET name = 'x', quantity = 10 WHERE
   'unchanged quantity passes the guard');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'no outbox row for unchanged quantity');
+SELECT is((SELECT name FROM public.items WHERE id = :'synced'::uuid), 'x', 'name really changed');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'synced'::uuid), 10, 'quantity untouched');
 
--- anon is blocked too (guard fires before any privilege-independent logic).
+-- anon holds UPDATE on items here, so the guard itself is what stops it.
 SET LOCAL ROLE anon;
 SELECT throws_ok(format($$UPDATE public.items SET quantity = 12 WHERE id = %L$$, :'synced'),
-  NULL, NULL, 'anon cannot write the quantity of a synced item');
+  'P0001', 'This item is synced with Shopify. Use an adjustment instead of setting the quantity.',
+  'anon absolute quantity write on synced item is blocked by the guard');
 RESET ROLE;
 
 -- Adjust RPC as admin.
@@ -83,6 +96,8 @@ SELECT is((SELECT delta FROM public.shopify_outbox), -2, 'outbox delta is -2');
 SELECT is((SELECT shopify_inventory_item_id FROM public.shopify_outbox), 'inv-A', 'outbox carries inventory item id');
 SELECT is((SELECT status FROM public.shopify_outbox), 'pending', 'outbox row is pending');
 SELECT is((SELECT item_id FROM public.shopify_outbox), :'synced'::uuid, 'outbox row points at the item');
+SELECT is((SELECT reason FROM public.shopify_outbox), 'scan', 'outbox row records the adjustment reason');
+SELECT is(current_setting('ravenpos.quantity_reason', true), '', 'reason setting cleared after the RPC');
 
 -- Vendor of another consignor and error cases.
 SET LOCAL ROLE authenticated;
@@ -134,6 +149,27 @@ SELECT lives_ok(
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'sale queued one outbox row');
 SELECT is((SELECT delta FROM public.shopify_outbox), -1, 'sale delta is -1');
+SELECT is((SELECT reason FROM public.shopify_outbox), NULL, 'sale-created row has no reason');
+
+-- NULL quantity on a synced item: no raise, delta counts NULL as 0.
+DELETE FROM public.shopify_outbox;
+UPDATE public.items SET quantity = 4 WHERE id = :'synced';
+DELETE FROM public.shopify_outbox;
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET quantity = NULL WHERE id = %L$$, :'synced'),
+  'setting quantity NULL on a synced item does not raise');
+RESET ROLE;
+SELECT is((SELECT delta FROM public.shopify_outbox), -4, 'NULL quantity queues delta -4');
+DELETE FROM public.shopify_outbox;
+
+-- sync_enabled NULL is treated as not synced by the RPC.
+ALTER TABLE public.items DISABLE TRIGGER USER;
+UPDATE public.items SET sync_enabled = NULL WHERE id = :'unsynced';
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SET LOCAL ROLE authenticated;
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'unsynced'),
+  'P0001', 'Item is not synced with Shopify', 'NULL sync_enabled is rejected by the RPC');
+RESET ROLE;
 
 -- Deleting a synced item keeps the pending row, detached.
 INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta) VALUES (:'synced_b', 'inv-B', -1);

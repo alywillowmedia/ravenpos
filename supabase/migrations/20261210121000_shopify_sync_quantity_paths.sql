@@ -38,7 +38,10 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.kick_shopify_sync_worker() FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.kick_shopify_sync_worker() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.kick_shopify_sync_worker() TO service_role;
+
+ALTER TABLE public.shopify_outbox ADD COLUMN IF NOT EXISTS reason text;
 
 -- ---------------------------------------------------------------------------
 -- Guard: client roles may not set an absolute quantity on a synced item.
@@ -48,7 +51,7 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  IF OLD.sync_enabled
+  IF OLD.sync_enabled IS TRUE
      AND NEW.quantity IS DISTINCT FROM OLD.quantity
      AND current_user IN ('authenticated', 'anon') THEN
     RAISE EXCEPTION 'This item is synced with Shopify. Use an adjustment instead of setting the quantity.'
@@ -63,6 +66,8 @@ CREATE TRIGGER items_shopify_quantity_guard
   BEFORE UPDATE ON public.items
   FOR EACH ROW EXECUTE FUNCTION public.items_shopify_quantity_guard();
 
+REVOKE ALL ON FUNCTION public.items_shopify_quantity_guard() FROM PUBLIC, anon, authenticated;
+
 -- ---------------------------------------------------------------------------
 -- Outbox: record every quantity change on a synced item as a delta.
 -- SECURITY DEFINER because client roles have no write access to shopify_outbox.
@@ -73,14 +78,20 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp
 AS $$
+DECLARE
+  v_delta integer;
 BEGIN
   IF NEW.quantity IS DISTINCT FROM OLD.quantity
-     AND NEW.sync_enabled
+     AND NEW.sync_enabled IS TRUE
      AND NEW.shopify_inventory_item_id IS NOT NULL
      AND COALESCE(current_setting('ravenpos.sync_origin', true), '') <> 'shopify' THEN
-    INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta)
-    VALUES (NEW.id, NEW.shopify_inventory_item_id, NEW.quantity - OLD.quantity);
-    PERFORM public.kick_shopify_sync_worker();
+    v_delta := COALESCE(NEW.quantity, 0) - COALESCE(OLD.quantity, 0);
+    IF v_delta <> 0 THEN
+      INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, reason)
+      VALUES (NEW.id, NEW.shopify_inventory_item_id, v_delta,
+              NULLIF(current_setting('ravenpos.quantity_reason', true), ''));
+      PERFORM public.kick_shopify_sync_worker();
+    END IF;
   END IF;
   RETURN NULL;
 END;
@@ -90,6 +101,8 @@ DROP TRIGGER IF EXISTS items_shopify_outbox ON public.items;
 CREATE TRIGGER items_shopify_outbox
   AFTER UPDATE OF quantity ON public.items
   FOR EACH ROW EXECUTE FUNCTION public.items_shopify_outbox();
+
+REVOKE ALL ON FUNCTION public.items_shopify_outbox() FROM PUBLIC, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
 -- Relative adjustment for synced items.
@@ -122,15 +135,17 @@ BEGIN
     RAISE EXCEPTION 'Not allowed';
   END IF;
 
-  IF NOT v_item.sync_enabled THEN
+  IF v_item.sync_enabled IS NOT TRUE THEN
     RAISE EXCEPTION 'Item is not synced with Shopify';
   END IF;
   IF p_delta IS NULL OR p_delta = 0 THEN
     RAISE EXCEPTION 'Adjustment cannot be zero';
   END IF;
 
-  UPDATE public.items SET quantity = quantity + p_delta WHERE id = p_item_id
+  PERFORM set_config('ravenpos.quantity_reason', COALESCE(p_reason, ''), true);
+  UPDATE public.items SET quantity = COALESCE(quantity, 0) + p_delta WHERE id = p_item_id
   RETURNING quantity INTO v_new;
+  PERFORM set_config('ravenpos.quantity_reason', '', true);
   RETURN v_new;
 END;
 $$;
