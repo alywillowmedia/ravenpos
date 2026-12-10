@@ -4,13 +4,13 @@ import { Select } from '../ui/Select';
 import { Badge } from '../ui/Badge';
 import type { Item, ItemInput } from '../../types';
 import type { StagedChange } from '../../hooks/useBulkEdit';
-import { isSyncedItem } from '../../lib/syncedQuantity';
+import { QUANTITY_ADJUST_FIELD, isSyncedItem, parseAdjustInput } from '../../lib/syncedQuantity';
 
 interface BulkEditTableProps {
     items: Item[];
     categories: string[];
     stagedChanges: Map<string, Map<string, StagedChange>>;
-    onStageChange: (itemId: string, field: keyof ItemInput, newValue: unknown, originalValue: unknown) => void;
+    onStageChange: (itemId: string, field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD, newValue: unknown, originalValue: unknown) => void;
     onEscapePressed: () => void;
 }
 
@@ -22,6 +22,8 @@ export function BulkEditTable({
     onEscapePressed,
 }: BulkEditTableProps) {
     const [bulkQuantity, setBulkQuantity] = useState('');
+    // Raw "Adjust by" text per synced row, so a lone "-" can be typed on the way to a negative.
+    const [adjustDrafts, setAdjustDrafts] = useState<Record<string, string>>({});
 
     // Handle escape key
     useEffect(() => {
@@ -44,7 +46,7 @@ export function BulkEditTable({
         { value: 'false', label: 'Inactive' },
     ];
 
-    const getFieldValue = useCallback((item: Item, field: keyof ItemInput) => {
+    const getFieldValue = useCallback((item: Item, field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD) => {
         const itemChanges = stagedChanges.get(item.id);
         if (itemChanges?.has(field)) {
             return itemChanges.get(field)!.newValue;
@@ -272,12 +274,30 @@ export function BulkEditTable({
                                         {isSyncedItem(item) ? (
                                             <div className="space-y-0.5">
                                                 <Input
-                                                    type="number"
-                                                    step="1"
-                                                    value={Number(getFieldValue(item, 'quantity')) - item.quantity}
+                                                    type="text"
+                                                    inputMode="numeric"
+                                                    value={adjustDrafts[item.id] ?? String(Number(getFieldValue(item, QUANTITY_ADJUST_FIELD) ?? 0))}
                                                     onChange={(e) => {
-                                                        const adjust = parseInt(e.target.value, 10) || 0;
-                                                        onStageChange(item.id, 'quantity', item.quantity + adjust, item.quantity);
+                                                        const raw = e.target.value;
+                                                        setAdjustDrafts((prev) => ({ ...prev, [item.id]: raw }));
+                                                        // Stage only a complete whole number; "" and "-" wait for more typing.
+                                                        const parsed = parseAdjustInput(raw);
+                                                        if (parsed !== null) {
+                                                            onStageChange(item.id, QUANTITY_ADJUST_FIELD, parsed, 0);
+                                                        }
+                                                    }}
+                                                    onBlur={() => {
+                                                        const raw = adjustDrafts[item.id];
+                                                        if (raw === undefined) return;
+                                                        if (parseAdjustInput(raw) === null) {
+                                                            // Incomplete entry: nothing was typed that counts.
+                                                            onStageChange(item.id, QUANTITY_ADJUST_FIELD, 0, 0);
+                                                        }
+                                                        setAdjustDrafts((prev) => {
+                                                            const next = { ...prev };
+                                                            delete next[item.id];
+                                                            return next;
+                                                        });
                                                     }}
                                                     aria-label={`Adjust by for ${item.name} (count ${item.quantity})`}
                                                     title="Adjust by"

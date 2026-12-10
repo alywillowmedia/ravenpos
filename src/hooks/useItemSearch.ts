@@ -1,3 +1,4 @@
+import { sellableItemsFilter } from '../lib/syncedQuantity';
 import { useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import type { Item } from '../types';
@@ -82,7 +83,7 @@ export function useItemSearch() {
 	          *,
 	          consignor:consignors!inner(id, consignor_number, name, commission_split, consignor_pays_card_fee, dealer_discount_percent, is_active)
 	        `)
-	                .gt('quantity', 0)
+	                .or(sellableItemsFilter())
 	                .eq('consignor.is_active', true)
 	                .order('name', { ascending: true });
 
@@ -129,7 +130,7 @@ export function useItemSearch() {
 	          *,
 	          consignor:consignors!inner(id, consignor_number, name, commission_split, consignor_pays_card_fee, dealer_discount_percent, is_active)
 	        `)
-	                    .gt('quantity', 0)
+	                    .or(sellableItemsFilter())
 	                    .eq('consignor.is_active', true)
 	                    .order('name', { ascending: true });
 

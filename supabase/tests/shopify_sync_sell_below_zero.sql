@@ -17,6 +17,8 @@ SELECT * FROM no_plan();
 \set admin_user 'c3000000-0000-0000-0000-000000000021'
 \set staff_user 'c3000000-0000-0000-0000-000000000022'
 \set staff_emp 'c4000000-0000-0000-0000-000000000021'
+\set aly_vendor_user 'c3000000-0000-0000-0000-000000000023'
+\set other_vendor_user 'c3000000-0000-0000-0000-000000000024'
 
 INSERT INTO public.consignors (id, consignor_number, name, commission_split, is_active) VALUES
   (:'other', 'SHOPTEST-BZOTHER', 'Below Zero Other Vendor', 0.60, TRUE);
@@ -39,14 +41,16 @@ INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
   (:'other_zero', :'other', 'SHOPTEST-BZ3', 'Below zero other vendor', 10, 0);
 ALTER TABLE public.items ENABLE TRIGGER USER;
 
-INSERT INTO auth.users (id) VALUES (:'admin_user'), (:'staff_user');
+INSERT INTO auth.users (id) VALUES (:'admin_user'), (:'staff_user'), (:'aly_vendor_user'), (:'other_vendor_user');
 ALTER TABLE public.employees DISABLE TRIGGER USER;
 INSERT INTO public.employees (id, name, pin_hash, pin_salt, hourly_rate, is_active, address_line_1)
 VALUES (:'staff_emp', 'Below Zero Staff', 'hash', 'salt', 20, TRUE, '1 Test Way');
 ALTER TABLE public.employees ENABLE TRIGGER USER;
 ALTER TABLE public.users DISABLE TRIGGER USER;
 INSERT INTO public.users (id, email, role, consignor_id, employee_id) VALUES
-  ('c3000000-0000-0000-0000-000000000021', 'admin-shopify-bz@example.test', 'admin', NULL, NULL);
+  ('c3000000-0000-0000-0000-000000000021', 'admin-shopify-bz@example.test', 'admin', NULL, NULL),
+  (:'aly_vendor_user', 'aly-vendor-shopify-bz@example.test', 'vendor', :'aly', NULL),
+  (:'other_vendor_user', 'other-vendor-shopify-bz@example.test', 'vendor', :'other', NULL);
 ALTER TABLE public.users ENABLE TRIGGER USER;
 -- Staff at the register sign in with a PIN: an auth user with a live employee session and no
 -- row in public.users (the shape EmployeePOS / the register run under).
@@ -144,7 +148,7 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'synced_one'::uuid), -1
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'staff sale queued exactly one outbox row');
 SELECT is((SELECT delta FROM public.shopify_outbox), -2, 'staff sale outbox delta is -2');
 
--- A mixed cart: a synced item sold below zero next to an ordinary item with stock.
+-- A cart of two synced items: one below zero, one with stock (an ordinary item in the cart is covered below).
 DELETE FROM public.shopify_outbox;
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', :'staff_user', TRUE);
@@ -190,6 +194,41 @@ SELECT lives_ok(format($$UPDATE public.items SET quantity = quantity + 1, qty_un
   'direct restock of the legacy-flagged item still works');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'legacy restock queued nothing');
+
+-- A real mixed cart: synced item at zero plus an ORDINARY item at zero. The ordinary item
+-- blocks the whole sale; nothing changes, nothing is queued.
+UPDATE public.items SET quantity = 0 WHERE id = :'synced_zero';
+DELETE FROM public.shopify_outbox;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', :'staff_user', TRUE);
+SELECT throws_ok(
+  format($$SELECT public.create_pos_sale_with_items(
+    '{"subtotal":20,"tax_amount":0,"total":20,"payment_method":"cash","cash_tendered":20}'::jsonb,
+    jsonb_build_array(
+      jsonb_build_object('item_id', %L, 'consignor_id', %L, 'sku', 'SHOPTEST-BZ1',
+        'name', 'Below zero synced', 'price', 10, 'quantity', 1, 'commission_split', 0.6),
+      jsonb_build_object('item_id', %L, 'consignor_id', %L, 'sku', 'SHOPTEST-BZ3',
+        'name', 'Below zero other vendor', 'price', 10, 'quantity', 1, 'commission_split', 0.6)))$$,
+    :'synced_zero', :'aly', :'other_zero', :'other'),
+  '23514', 'Insufficient inventory for one or more POS sale items.',
+  'mixed cart with an ordinary item at zero is refused');
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'synced_zero'::uuid), 0, 'the synced item in the refused cart is unchanged');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'other_zero'::uuid), 0, 'the ordinary item in the refused cart is unchanged');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'refused mixed cart queued no outbox row');
+
+-- adjust_synced_item_quantity as vendors.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', :'aly_vendor_user', TRUE);
+SELECT is(public.adjust_synced_item_quantity(:'synced_zero'::uuid, 3, 'manual_edit'), 3, 'the sync vendor can adjust their own synced item');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'unsynced_zero'),
+  'P0001', 'Item is not synced with Shopify', 'the sync vendor cannot adjust their unsynced item');
+SELECT set_config('request.jwt.claim.sub', :'other_vendor_user', TRUE);
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'synced_zero'),
+  'P0001', 'Not allowed', 'another vendor cannot adjust the synced item');
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'synced_zero'::uuid), 3, 'only the permitted adjustment applied');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'exactly one outbox row from the vendor adjustment');
 
 SELECT * FROM finish();
 ROLLBACK;

@@ -23,6 +23,7 @@ import { useToast } from '../contexts/ToastContext';
 import { formatCurrency } from '../lib/utils';
 import { getAppliedCompareAtPrice } from '../lib/itemPricing';
 import type { Item, ItemInput } from '../types';
+import type { QUANTITY_ADJUST_FIELD } from '../lib/syncedQuantity';
 
 function formatAddedDate(value: string): string {
     const date = new Date(value);
@@ -136,9 +137,9 @@ export function Inventory() {
         };
     }, [debouncedSearchQuery, fetchMatchingSummary, filterCategory, filterConsignor, summaryRefreshKey, view]);
 
-    const handleUpdate = async (data: Partial<Item>) => {
+    const handleUpdate = async (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => {
         if (!editItem) return { error: 'No item' };
-        const result = await updateItem(editItem.id, data);
+        const result = await updateItem(editItem.id, data, { quantityDelta: options?.quantityDelta, reason: 'manual_edit' });
         if (!result.error) {
             setEditItem(null);
             setIsEditItemDirty(false);
@@ -334,7 +335,7 @@ export function Inventory() {
 
     const handleStageChange = useCallback((
         itemId: string,
-        field: keyof ItemInput,
+        field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD,
         newValue: unknown,
         originalValue: unknown
     ) => {

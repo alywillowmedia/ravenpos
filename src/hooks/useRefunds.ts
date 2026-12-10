@@ -2,7 +2,7 @@ import { useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { calculateProRatedRefundAmount } from '../lib/refundCalculations';
 import { allocateRefundToTenders, getSaleTenders, sumTenderAmounts } from '../lib/tenders';
-import { describeAdjustError, isSyncedItem, splitQuantityUpdate } from '../lib/syncedQuantity';
+import { describeAdjustError, isSyncedItem } from '../lib/syncedQuantity';
 import type { Sale, SaleItem, RefundItem, Refund, PaymentBreakdownEntry } from '../types';
 
 interface SaleWithItems {
@@ -257,33 +257,39 @@ export function useRefunds() {
                         .eq('id', item.item_id)
                         .single();
 
-                    if (currentItem) {
-                        // Update local quantity and add to unlabeled count (restocked items need new labels)
-                        // Items synced with Shopify take the quantity as a relative adjustment instead.
-                        const { updates: restockUpdates, delta } = splitQuantityUpdate(currentItem, {
-                            quantity: currentItem.quantity + item.quantity,
-                            qty_unlabeled: (currentItem.qty_unlabeled || 0) + item.quantity
+                    if (currentItem && isSyncedItem(currentItem)) {
+                        // Synced with Shopify: the count goes up by exactly the refunded units, as an
+                        // adjustment. Labels are recorded only once the adjustment has succeeded.
+                        const { error: adjustError } = await supabase.rpc('adjust_synced_item_quantity', {
+                            p_item_id: item.item_id,
+                            p_delta: item.quantity,
+                            p_reason: 'refund_restock',
                         });
+                        if (adjustError) {
+                            console.error('Failed to restock synced item:', item.item_id);
+                            restockWarnings.push(`${item.name}: the count was not changed. ${describeAdjustError(adjustError)}`);
+                        } else {
+                            const { error: labelError } = await supabase
+                                .from('items')
+                                .update({ qty_unlabeled: (currentItem.qty_unlabeled || 0) + item.quantity })
+                                .eq('id', item.item_id);
+                            if (labelError) {
+                                console.error('Failed to update unlabeled count for item:', item.item_id);
+                                restockWarnings.push(`${item.name}: the count was restocked, but the unlabeled count was not updated.`);
+                            }
+                        }
+                    } else if (currentItem) {
+                        // Update local quantity and add to unlabeled count (restocked items need new labels)
                         const { error: updateError } = await supabase
                             .from('items')
-                            .update(restockUpdates)
+                            .update({
+                                quantity: currentItem.quantity + item.quantity,
+                                qty_unlabeled: (currentItem.qty_unlabeled || 0) + item.quantity
+                            })
                             .eq('id', item.item_id);
 
                         if (updateError) {
                             console.error('Failed to update quantity for item:', item.item_id);
-                            if (isSyncedItem(currentItem)) {
-                                restockWarnings.push(`${item.name}: the count was not changed.`);
-                            }
-                        } else if (delta !== 0) {
-                            const { error: adjustError } = await supabase.rpc('adjust_synced_item_quantity', {
-                                p_item_id: item.item_id,
-                                p_delta: delta,
-                                p_reason: 'refund_restock',
-                            });
-                            if (adjustError) {
-                                console.error('Failed to restock synced item:', item.item_id);
-                                restockWarnings.push(`${item.name}: the count was not changed. ${describeAdjustError(adjustError)}`);
-                            }
                         }
                     }
                 }

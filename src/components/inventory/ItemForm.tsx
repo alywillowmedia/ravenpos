@@ -3,16 +3,16 @@ import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import { Button } from '../ui/Button';
 import { ImageUpload } from '../ui/ImageUpload';
-import type { Consignor, Item } from '../../types';
+import type { Consignor, Item , ItemInput } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
-import { isSyncedItem } from '../../lib/syncedQuantity';
+import { buildItemSubmission, isSyncedItem, parseAdjustInput } from '../../lib/syncedQuantity';
 import { SyncedQuantityFields } from './SyncedQuantityFields';
 
 interface ItemFormProps {
     item?: Item;
     consignors: Consignor[];
     categories: string[];
-    onSubmit: (data: Partial<Item>) => Promise<{ error: string | null }>;
+    onSubmit: (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => Promise<{ error: string | null }>;
     onCancel: () => void;
     hideConsignor?: boolean;
     defaultConsignorId?: string;
@@ -45,7 +45,7 @@ export function ItemForm({
     const [error, setError] = useState<string | null>(null);
     // Items synced with Shopify take the count as a relative "Adjust by", never an absolute value.
     const isSynced = item ? isSyncedItem(item) : false;
-    const [adjustBy, setAdjustBy] = useState<number | ''>(0);
+    const [adjustBy, setAdjustBy] = useState('0');
 
     const [formData, setFormData] = useState<ItemFormData>({
         consignor_id: item?.consignor_id || defaultConsignorId || '',
@@ -75,11 +75,17 @@ export function ItemForm({
 
     const handleSubmit = async (e: FormEvent) => {
         e.preventDefault();
+        if (isSubmitting) return;
         setError(null);
 
-        const normalizedQuantity = isSynced && item
-            ? item.quantity + (adjustBy === '' ? 0 : adjustBy)
-            : formData.quantity === '' ? 1 : formData.quantity;
+        // A synced item sends exactly what was typed in "Adjust by"; its count is never re-derived.
+        const adjust = adjustBy.trim() === '' ? 0 : parseAdjustInput(adjustBy);
+        if (isSynced && adjust === null) {
+            setError('Adjust by must be a whole number');
+            return;
+        }
+
+        const normalizedQuantity = formData.quantity === '' ? 1 : formData.quantity;
         const normalizedPrice = formData.price === '' ? 0 : formData.price;
         const normalizedCompareAtPrice = formData.compare_at_price === '' ? null : formData.compare_at_price;
 
@@ -101,16 +107,23 @@ export function ItemForm({
         }
 
         setIsSubmitting(true);
-        const result = await onSubmit({
+        const submission = buildItemSubmission(item, {
             ...formData,
             quantity: normalizedQuantity,
             price: normalizedPrice,
             compare_at_price: normalizedCompareAtPrice,
-        });
+        }, adjust ?? 0);
+        const result = await onSubmit(
+            submission.fields as Partial<ItemInput>,
+            submission.quantityDelta !== undefined ? { quantityDelta: submission.quantityDelta } : undefined
+        );
         setIsSubmitting(false);
 
         if (result.error) {
+            // Keep what was typed so it can be retried.
             setError(result.error);
+        } else {
+            setAdjustBy('0');
         }
     };
 
@@ -269,7 +282,7 @@ export function ItemForm({
                 <Button type="button" variant="ghost" onClick={onCancel}>
                     Cancel
                 </Button>
-                <Button type="submit" isLoading={isSubmitting}>
+                <Button type="submit" isLoading={isSubmitting} disabled={isSubmitting}>
                     {item ? 'Save Changes' : 'Add Item'}
                 </Button>
             </div>

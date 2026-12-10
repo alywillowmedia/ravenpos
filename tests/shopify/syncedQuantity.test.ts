@@ -316,6 +316,29 @@ describe('the client never writes Shopify sync fields to items', () => {
         }
     });
 
+    it('no item insert/update/upsert payload spreads another object (a full item would carry sync fields)', () => {
+        const offenders: string[] = [];
+        for (const file of srcFiles) {
+            for (const payload of itemWritePayloads(read(file))) {
+                if (/\.\.\./.test(payload)) offenders.push(relative(REPO, file));
+            }
+        }
+        expect(offenders).toEqual([]);
+    });
+
+    it('ItemInput rejects every sync field at compile time', () => {
+        const guard = read(join(SRC, 'types', 'itemInputGuard.ts'));
+        for (const key of SYNC_KEYS) {
+            expect(guard).toMatch(new RegExp(`@ts-expect-error[^\\n]*\\n[^\\n]*${key}`));
+        }
+    });
+
+    it('register search uses sellableItemsFilter in both queries and no longer hides synced items at zero', () => {
+        const text = read(join(SRC, 'hooks', 'useItemSearch.ts'));
+        expect(text).not.toContain(".gt('quantity', 0)");
+        expect(text.split('sellableItemsFilter()').length - 1).toBe(2);
+    });
+
     it('the Item type keeps the sync fields as read-only data', () => {
         const types = read(join(SRC, 'types', 'index.ts'));
         for (const key of ['sync_enabled', 'shopify_available', 'shopify_level_updated_at']) {

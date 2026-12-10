@@ -8,6 +8,7 @@ import { Input } from '../components/ui/Input';
 import { useInventory } from '../hooks/useInventory';
 import { cn } from '../lib/utils';
 import { isSyncedItem } from '../lib/syncedQuantity';
+import { runScanBatch } from '../lib/scanInventoryBatch';
 import type { Item } from '../types';
 
 type ScanMode = 'add' | 'remove';
@@ -110,16 +111,14 @@ export function ScanInventory() {
         setError(null);
 
         try {
-            // Process updates sequentially to avoid conflicts
-            for (const si of scannedItems) {
+            // One at a time. Entries that succeed leave the list, so a retry can never repeat
+            // an adjustment that already went through; only failed entries remain.
+            const batch = await runScanBatch(scannedItems, async (si) => {
                 if (isSyncedItem(si.item)) {
                     // Synced with Shopify: a relative adjustment, not clamped at zero.
                     const delta = mode === 'add' ? si.quantityChange : -si.quantityChange;
                     const adjustment = await adjustQuantity(si.item.id, delta, 'scan_inventory');
-                    if (adjustment.error) {
-                        throw new Error(adjustment.error);
-                    }
-                    continue;
+                    return adjustment.error;
                 }
 
                 const currentQuantity = si.item.quantity;
@@ -127,19 +126,25 @@ export function ScanInventory() {
                     ? currentQuantity + si.quantityChange
                     : Math.max(0, currentQuantity - si.quantityChange);
 
-                const result = await updateItem(si.item.id, { quantity: newQuantity });
-                if (result.error) {
-                    throw new Error(result.error);
-                }
-            }
+                const result = await updateItem(si.item.id, { quantity: newQuantity }, { knownItem: si.item });
+                return result.error;
+            });
 
-            const totalUnits = scannedItems.reduce((sum, si) => sum + si.quantityChange, 0);
-            setSuccessMessage(
-                `Successfully ${mode === 'add' ? 'added' : 'removed'} ${totalUnits} unit${totalUnits !== 1 ? 's' : ''} across ${scannedItems.length} SKU${scannedItems.length !== 1 ? 's' : ''}`
-            );
-            setScannedItems([]);
-        } catch (err) {
-            setError(err instanceof Error ? err.message : 'Failed to update inventory');
+            const appliedIds = new Set(batch.applied.map((si) => si.item.id));
+            setScannedItems((prev) => prev.filter((si) => !appliedIds.has(si.item.id)));
+
+            const appliedUnits = batch.applied.reduce((sum, si) => sum + si.quantityChange, 0);
+            if (batch.failed.length === 0) {
+                setSuccessMessage(
+                    `Successfully ${mode === 'add' ? 'added' : 'removed'} ${appliedUnits} unit${appliedUnits !== 1 ? 's' : ''} across ${batch.applied.length} SKU${batch.applied.length !== 1 ? 's' : ''}`
+                );
+            } else {
+                const first = batch.failed[0];
+                setError(
+                    `${batch.applied.length} applied, ${batch.failed.length} failed. ` +
+                    `${first.entry.item.name}: ${first.error} The failed items are still listed; submit again to retry only those.`
+                );
+            }
         } finally {
             setIsSubmitting(false);
             inputRef.current?.focus();

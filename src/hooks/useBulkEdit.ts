@@ -1,8 +1,9 @@
 import { useState, useCallback, useMemo } from 'react';
 import type { ItemInput } from '../types';
+import { splitStagedChanges, type QUANTITY_ADJUST_FIELD } from '../lib/syncedQuantity';
 
 export interface StagedChange {
-    field: keyof ItemInput;
+    field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD;
     originalValue: unknown;
     newValue: unknown;
 }
@@ -34,7 +35,7 @@ export interface UseBulkEditReturn {
     isSelected: (id: string) => boolean;
 
     // Change management
-    stageChange: (itemId: string, field: keyof ItemInput, newValue: unknown, originalValue: unknown) => void;
+    stageChange: (itemId: string, field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD, newValue: unknown, originalValue: unknown) => void;
     getStagedChanges: (itemId: string) => Map<string, StagedChange> | undefined;
     getAllStagedChanges: () => Map<string, Map<string, StagedChange>>;
     getChangeSummary: () => Array<{
@@ -46,7 +47,7 @@ export interface UseBulkEditReturn {
     discardItemChanges: (itemId: string) => void;
 
     // Prepare updates for commit
-    prepareUpdates: () => Array<{ id: string; changes: Partial<ItemInput> }>;
+    prepareUpdates: () => Array<{ id: string; changes: Partial<ItemInput>; quantityDelta?: number }>;
 }
 
 export function useBulkEdit(): UseBulkEditReturn {
@@ -174,7 +175,7 @@ export function useBulkEdit(): UseBulkEditReturn {
     // Change management
     const stageChange = useCallback((
         itemId: string,
-        field: keyof ItemInput,
+        field: keyof ItemInput | typeof QUANTITY_ADJUST_FIELD,
         newValue: unknown,
         originalValue: unknown
     ) => {
@@ -252,15 +253,13 @@ export function useBulkEdit(): UseBulkEditReturn {
 
     // Prepare updates for database commit
     const prepareUpdates = useCallback(() => {
-        const updates: Array<{ id: string; changes: Partial<ItemInput> }> = [];
+        const updates: Array<{ id: string; changes: Partial<ItemInput>; quantityDelta?: number }> = [];
 
         state.stagedChanges.forEach((itemChanges, itemId) => {
-            const changes: Partial<ItemInput> = {};
-            itemChanges.forEach((change) => {
-                (changes as Record<string, unknown>)[change.field] = change.newValue;
-            });
-            if (Object.keys(changes).length > 0) {
-                updates.push({ id: itemId, changes });
+            // A synced row's typed "Adjust by" amount stays a delta; everything else is a field value.
+            const { changes, quantityDelta } = splitStagedChanges(itemChanges);
+            if (Object.keys(changes).length > 0 || quantityDelta !== undefined) {
+                updates.push({ id: itemId, changes: changes as Partial<ItemInput>, quantityDelta });
             }
         });
 

@@ -517,8 +517,8 @@ export function RefundModal({ isOpen, onClose }: RefundModalProps) {
                     <div role="alert" className="p-3 rounded-lg bg-[var(--color-danger-bg)] text-[var(--color-danger)] text-sm text-left">
                         <p className="font-medium">The refund went through, but some stock counts were not updated:</p>
                         <ul className="list-disc pl-5">
-                            {completedRefund!.restock_warnings.map((warning) => (
-                                <li key={warning}>{warning}</li>
+                            {completedRefund!.restock_warnings.map((warning, index) => (
+                                <li key={index}>{warning}</li>
                             ))}
                         </ul>
                     </div>

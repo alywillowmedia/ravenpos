@@ -44,6 +44,7 @@ export function ChangeSummaryModal({
             price: 'Price',
             compare_at_price: 'Compare-at',
             quantity: 'Quantity',
+            quantity_adjust: 'Adjust count by',
             category: 'Category',
             is_listed: 'Status',
         };

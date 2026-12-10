@@ -379,7 +379,21 @@ export interface Invoice {
 export type ConsignorInput = Omit<Consignor, 'id' | 'created_at' | 'updated_at'> & {
     scheduled_rate_change?: ScheduledConsignorRateChangeInput | null;
 };
-export type ItemInput = Omit<Item, 'id' | 'created_at' | 'updated_at' | 'consignor'>;
+// Payload type for item inserts/updates. The sync fields are written only by the sync, never by the
+// app, so they are not part of it (the database rejects them from client roles).
+export type ItemInput = Omit<
+    Item,
+    | 'id'
+    | 'created_at'
+    | 'updated_at'
+    | 'consignor'
+    | 'sync_enabled'
+    | 'shopify_product_id'
+    | 'shopify_variant_id'
+    | 'shopify_inventory_item_id'
+    | 'shopify_available'
+    | 'shopify_level_updated_at'
+>;
 
 // Cart types for POS
 export interface CartItem {

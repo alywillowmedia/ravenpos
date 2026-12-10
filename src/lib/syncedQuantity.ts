@@ -76,3 +76,93 @@ export function describeAdjustError(error: { message?: string } | null | undefin
     if (message.includes('synced with Shopify')) return SYNC_STATE_CHANGED_MESSAGE;
     return message || 'The adjustment failed.';
 }
+
+// ---------------------------------------------------------------------------
+// Typed adjustments: for a synced item the amount a person types travels unchanged to the
+// RPC. Counts are never subtracted from a second snapshot.
+// ---------------------------------------------------------------------------
+
+/** Staged-change key used by bulk edit for a synced row's typed "Adjust by" amount. */
+export const QUANTITY_ADJUST_FIELD = 'quantity_adjust';
+
+/** Whole number (negative allowed), or null while the entry is empty, a lone "-", or not an integer. */
+export function parseAdjustInput(raw: string): number | null {
+    const trimmed = raw.trim();
+    if (!/^[+-]?\d+$/.test(trimmed)) return null;
+    return Number.parseInt(trimmed, 10);
+}
+
+/**
+ * Turns form state into what the update API takes. A synced item sends its typed amount as
+ * `quantityDelta` and no quantity; any other item (or a new one) sends its absolute quantity
+ * and no delta.
+ */
+export function buildItemSubmission<T extends { quantity?: number }>(
+    item: SyncedItemFields | undefined,
+    fields: T,
+    adjustBy: number
+): { fields: T | Omit<T, 'quantity'>; quantityDelta?: number } {
+    if (item && isSyncedItem(item)) {
+        const { quantity: _ignored, ...rest } = fields;
+        void _ignored;
+        return { fields: rest, quantityDelta: adjustBy };
+    }
+    return { fields };
+}
+
+export type ItemWritePlan<T> =
+    | { ok: true; fields: T | Omit<T, 'quantity'>; delta: number; droppedQuantity: boolean }
+    | { ok: false; error: string };
+
+/**
+ * Decides how an update is written, given the item's current classification.
+ * - synced + typed delta: fields without quantity, delta as typed.
+ * - synced + absolute quantity and no delta (a programming error or a stale screen): the
+ *   quantity is dropped and flagged; no delta is ever derived from it.
+ * - delta supplied but the item is not synced (state changed since the screen loaded): refused.
+ * - otherwise the updates object is returned untouched.
+ */
+export function planItemWrite<T extends { quantity?: number }>(
+    item: SyncedItemFields,
+    updates: T,
+    quantityDelta: number | undefined
+): ItemWritePlan<T> {
+    const synced = isSyncedItem(item);
+    if (quantityDelta !== undefined && !synced) {
+        return { ok: false, error: SYNC_STATE_CHANGED_MESSAGE };
+    }
+    if (!synced) {
+        return { ok: true, fields: updates, delta: 0, droppedQuantity: false };
+    }
+    const { quantity, ...rest } = updates;
+    return {
+        ok: true,
+        fields: rest,
+        delta: quantityDelta ?? 0,
+        droppedQuantity: quantityDelta === undefined && quantity !== undefined,
+    };
+}
+
+/** Separates a bulk-edit row's staged changes into field changes and the typed delta. */
+export function splitStagedChanges(
+    staged: Map<string, { field: string; newValue: unknown }>
+): { changes: Record<string, unknown>; quantityDelta: number | undefined } {
+    const changes: Record<string, unknown> = {};
+    let quantityDelta: number | undefined;
+    staged.forEach((change) => {
+        if (change.field === QUANTITY_ADJUST_FIELD) {
+            quantityDelta = Number(change.newValue);
+        } else {
+            changes[change.field] = change.newValue;
+        }
+    });
+    return { changes, quantityDelta };
+}
+
+/**
+ * PostgREST `or` expression for register search: stocked items, plus synced items at any count.
+ * Pass it to its own .or() call so it is ANDed with the name filter.
+ */
+export function sellableItemsFilter(): string {
+    return `quantity.gt.0,and(sync_enabled.eq.true,consignor_id.eq.${SHOPIFY_SYNC_CONSIGNOR_ID})`;
+}

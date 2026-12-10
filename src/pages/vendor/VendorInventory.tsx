@@ -16,7 +16,7 @@ import { Tabs } from '../../components/ui/Tabs';
 import { Card, CardContent } from '../../components/ui/Card';
 import { InventoryDiscountsTab } from '../../components/inventory/InventoryDiscountsTab';
 import { getAppliedCompareAtPrice } from '../../lib/itemPricing';
-import type { Item } from '../../types';
+import type { Item, ItemInput } from '../../types';
 
 export function VendorInventory() {
     const { userRecord } = useAuth();
@@ -51,9 +51,9 @@ export function VendorInventory() {
         return result;
     };
 
-    const handleUpdateItem = async (data: Partial<Item>) => {
+    const handleUpdateItem = async (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => {
         if (!editingItem) return { error: 'No item' };
-        const result = await updateItem(editingItem.id, data);
+        const result = await updateItem(editingItem.id, data, { quantityDelta: options?.quantityDelta, reason: 'manual_edit' });
         if (!result.error) {
             setEditingItem(null);
         }

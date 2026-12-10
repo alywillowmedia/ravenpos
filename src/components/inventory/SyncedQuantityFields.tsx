@@ -1,17 +1,18 @@
 import { Input } from '../ui/Input';
+import { parseAdjustInput } from '../../lib/syncedQuantity';
 
 interface SyncedQuantityFieldsProps {
-    /** The count the screen loaded with. */
+    /** The count the screen loaded with (display only). */
     quantity: number;
-    /** Relative change to apply; '' while the field is empty. */
-    adjustBy: number | '';
-    onAdjustByChange: (value: number | '') => void;
+    /** What the person has typed, as text, so a lone "-" can be typed on the way to a negative. */
+    adjustBy: string;
+    onAdjustByChange: (value: string) => void;
     quantityLabel?: string;
 }
 
 /**
  * Quantity controls for an item synced with Shopify: the count is read-only and changes
- * are entered as an "Adjust by" amount, which is applied as a relative adjustment.
+ * are entered as an "Adjust by" amount, which is sent as a relative adjustment as typed.
  */
 export function SyncedQuantityFields({
     quantity,
@@ -19,7 +20,8 @@ export function SyncedQuantityFields({
     onAdjustByChange,
     quantityLabel = 'Qty',
 }: SyncedQuantityFieldsProps) {
-    const delta = adjustBy === '' ? 0 : adjustBy;
+    const parsed = parseAdjustInput(adjustBy);
+    const invalid = adjustBy.trim() !== '' && adjustBy.trim() !== '-' && parsed === null;
     return (
         <>
             <Input
@@ -32,21 +34,12 @@ export function SyncedQuantityFields({
             />
             <Input
                 label="Adjust by"
-                type="number"
-                step="1"
+                type="text"
+                inputMode="numeric"
                 value={adjustBy}
-                onChange={(e) => {
-                    if (e.target.value === '') {
-                        onAdjustByChange('');
-                        return;
-                    }
-                    const parsed = parseInt(e.target.value, 10);
-                    onAdjustByChange(Number.isNaN(parsed) ? '' : parsed);
-                }}
-                onBlur={() => {
-                    if (adjustBy === '') onAdjustByChange(0);
-                }}
-                hint={delta === 0 ? 'Whole number, e.g. 2 or -1' : `New count: ${quantity + delta}`}
+                onChange={(e) => onAdjustByChange(e.target.value)}
+                error={invalid ? 'Enter a whole number' : undefined}
+                hint={parsed === null || parsed === 0 ? 'Whole number, e.g. 2 or -1' : `New count: ${quantity + parsed}`}
             />
         </>
     );
