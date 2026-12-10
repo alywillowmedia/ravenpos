@@ -316,8 +316,7 @@ test_shopify() {
 
   local migration_file test_file test_output
   for migration_file in \
-    "${ROOT_DIR}"/supabase/migrations/20261210*_shopify_sync_*.sql \
-    "${ROOT_DIR}"/supabase/migrations/20261210*_synced_items_*.sql; do
+    "${ROOT_DIR}"/supabase/migrations/20261210*.sql; do
     [[ -f "$migration_file" ]] || continue
     printf 'Applying %s\n' "${migration_file#${ROOT_DIR}/}"
     psql "$LOCAL_DB_URL" --quiet --set ON_ERROR_STOP=1 --file "$migration_file"

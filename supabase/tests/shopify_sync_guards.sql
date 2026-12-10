@@ -97,6 +97,11 @@ SELECT throws_ok(
   'consignor_id cannot change on a linked item'
 );
 SELECT throws_ok(
+  format($$UPDATE public.items SET consignor_id = %L, shopify_inventory_item_id = NULL WHERE id = %L$$, :'other', :'aly_item1'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'consignor_id cannot change on a linked item even when the link is cleared in the same update'
+);
+SELECT throws_ok(
   format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-1' WHERE id = %L$$, :'aly_item2'),
   '23505', NULL,
   'the same inventory item id cannot link two items'
@@ -167,6 +172,27 @@ SELECT throws_ok(
   format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'aly_item2'),
   'P0001', 'Shopify sync is limited to the configured vendor',
   'no active config: sync_enabled is refused'
+);
+
+-- Ordinary edits to an already-linked item must pass regardless of config state.
+SELECT lives_ok(
+  format($$UPDATE public.items SET quantity = quantity - 1 WHERE id = %L$$, :'aly_item1'),
+  'inactive config: an ordinary update to a linked item still works'
+);
+DELETE FROM public.shopify_config;
+SELECT lives_ok(
+  format($$UPDATE public.items SET quantity = quantity + 1, price = 12 WHERE id = %L$$, :'aly_item1'),
+  'deleted config: an ordinary update to a linked item still works'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-3' WHERE id = %L$$, :'aly_item2'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'deleted config: newly linking an item is still refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-4' WHERE id = %L$$, :'aly_item1'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'deleted config: changing an existing link is refused'
 );
 
 SELECT * FROM finish();

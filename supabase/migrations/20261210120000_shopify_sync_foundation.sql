@@ -161,7 +161,17 @@ BEGIN
     OR NEW.shopify_variant_id IS NOT NULL
     OR NEW.shopify_inventory_item_id IS NOT NULL;
 
-  IF v_new_linked THEN
+  -- On UPDATE the vendor/config check applies only when the link is being created
+  -- or changed, so ordinary edits (sales, refunds, price) to an already-linked row
+  -- keep working even if the config is later deactivated or removed.
+  IF v_new_linked AND (
+    TG_OP = 'INSERT'
+    OR NEW.sync_enabled IS DISTINCT FROM OLD.sync_enabled
+    OR NEW.shopify_product_id IS DISTINCT FROM OLD.shopify_product_id
+    OR NEW.shopify_variant_id IS DISTINCT FROM OLD.shopify_variant_id
+    OR NEW.shopify_inventory_item_id IS DISTINCT FROM OLD.shopify_inventory_item_id
+    OR NEW.consignor_id IS DISTINCT FROM OLD.consignor_id
+  ) THEN
     SELECT consignor_id INTO v_config_consignor
     FROM public.shopify_config
     WHERE is_active
