@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+    __operationNamesForTest,
     __runForTest,
     createShopifyClient,
     type ShopifyClientDeps,
 } from '../../supabase/functions/_shared/shopifySync/client.ts';
 import {
+    ALLOWED_OPERATIONS,
     ShopifyDefinitiveError,
+    ShopifyIdempotencyError,
     ShopifyRetryableError,
     ShopifyScopeError,
     ShopifyUnknownOutcomeError,
@@ -122,6 +125,9 @@ describe('adjustAvailable', () => {
         await expect(h.client.adjustAvailable(adjustArgs)).resolves.toBeUndefined();
         expect(h.tokenCalls()).toHaveLength(2);
         expect(h.gqlCalls()).toHaveLength(2);
+        const [first, second] = h.gqlCalls();
+        expect(String(second.init.body)).toBe(String(first.init.body));
+        expect(String(first.init.body)).toContain('key-abc');
     });
 
     it('a second 401 after refreshing is definitive', async () => {
@@ -310,7 +316,8 @@ describe('webhooks', () => {
             json({
                 data: {
                     webhookSubscriptions: {
-                        nodes: [{ id: 'gid://shopify/WebhookSubscription/5', topic: 'INVENTORY_LEVELS_UPDATE', endpoint: { __typename: 'WebhookHttpEndpoint', callbackUrl: 'https://x/y' } }],
+                        nodes: [{ id: 'gid://shopify/WebhookSubscription/5', topic: 'INVENTORY_LEVELS_UPDATE', uri: 'https://x/y' }],
+                        pageInfo: { hasNextPage: false, endCursor: null },
                     },
                 },
             }),
@@ -322,8 +329,9 @@ describe('webhooks', () => {
         const h = harness([json({ data: { webhookSubscriptionCreate: { webhookSubscription: { id: 'gid://shopify/WebhookSubscription/77' }, userErrors: [] } } })]);
         await expect(h.client.createInventoryWebhook('https://cb')).resolves.toBe('77');
         const body = JSON.parse(String(h.gqlCalls()[0].init.body));
-        expect(body.variables.topic).toBe('INVENTORY_LEVELS_UPDATE');
-        expect(body.variables.webhookSubscription.callbackUrl).toBe('https://cb');
+        expect(body.query).toContain('topic: INVENTORY_LEVELS_UPDATE');
+        expect(body.query).toContain('{ uri: $uri, format: JSON }');
+        expect(body.variables).toEqual({ uri: 'https://cb' });
     });
 
     it('create surfaces userErrors as definitive', async () => {
@@ -341,9 +349,185 @@ describe('webhooks', () => {
 describe('operation allow-list', () => {
     it('rejects ProductDelete before any network call', async () => {
         const h = harness([]);
-        await expect(
-            __runForTest(h.deps, 'ProductDelete', 'mutation ProductDelete($id: ID!) { x }', { id: '1' }),
-        ).rejects.toThrow('Shopify operation not allowed');
+        await expect(__runForTest(h.deps, 'ProductDelete', { id: '1' })).rejects.toThrow('Shopify operation not allowed');
         expect(h.calls).toHaveLength(0);
+    });
+
+    it('every document declares exactly one operation named after its key', () => {
+        const ops = __operationNamesForTest();
+        expect(ops.map((o) => o.key).sort()).toEqual([...ALLOWED_OPERATIONS].sort());
+        for (const o of ops) {
+            expect(o.name).toBe(o.key);
+            expect(o.topLevelBlocks).toBe(1);
+            expect(['query', 'mutation']).toContain(o.kind);
+        }
+    });
+
+    it('the only mutation documents are InventoryAdjust, WebhookCreate, WebhookDelete', () => {
+        const mutations = __operationNamesForTest().filter((o) => o.kind === 'mutation').map((o) => o.key).sort();
+        expect(mutations).toEqual(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
+    });
+
+    it('sends the document that belongs to the operation key', async () => {
+        const h = harness([adjustOk()]);
+        await h.client.adjustAvailable(adjustArgs);
+        const sent = JSON.parse(String(h.gqlCalls()[0].init.body));
+        expect(sent.operationName).toBe('InventoryAdjust');
+        expect(sent.query).toMatch(/^mutation InventoryAdjust\(/);
+    });
+});
+
+describe('userError classification (InventoryAdjust)', () => {
+    const withCode = (code: string) => json({ data: { inventoryAdjustQuantities: { userErrors: [{ code, message: 'm' }] } } });
+
+    it('SERVICE_UNAVAILABLE is retryable and carries the code', async () => {
+        const h = harness([withCode('SERVICE_UNAVAILABLE')]);
+        const err = await h.client.adjustAvailable(adjustArgs).catch((e) => e);
+        expect(err).toBeInstanceOf(ShopifyRetryableError);
+        expect(err.code).toBe('SERVICE_UNAVAILABLE');
+    });
+
+    it('IDEMPOTENCY_CONCURRENT_REQUEST is retryable and carries the code', async () => {
+        const h = harness([withCode('IDEMPOTENCY_CONCURRENT_REQUEST')]);
+        const err = await h.client.adjustAvailable(adjustArgs).catch((e) => e);
+        expect(err).toBeInstanceOf(ShopifyRetryableError);
+        expect(err.code).toBe('IDEMPOTENCY_CONCURRENT_REQUEST');
+    });
+
+    for (const code of ['IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED', 'IDEMPOTENCY_KEY_PARAMETER_MISMATCH']) {
+        it(`${code} is a ShopifyIdempotencyError with the code`, async () => {
+            const h = harness([withCode(code)]);
+            const err = await h.client.adjustAvailable(adjustArgs).catch((e) => e);
+            expect(err).toBeInstanceOf(ShopifyIdempotencyError);
+            expect(err.code).toBe(code);
+        });
+    }
+
+    it('other codes are definitive and carry the first code', async () => {
+        const h = harness([withCode('INVALID_QUANTITY_NEGATIVE')]);
+        const err = await h.client.adjustAvailable(adjustArgs).catch((e) => e);
+        expect(err).toBeInstanceOf(ShopifyDefinitiveError);
+        expect(err.code).toBe('INVALID_QUANTITY_NEGATIVE');
+    });
+
+    it('top-level error codes are carried on the error', async () => {
+        const h = harness([json({ errors: [{ message: 'x', extensions: { code: 'ACCESS_DENIED' } }] })]);
+        const err = await h.client.adjustAvailable(adjustArgs).catch((e) => e);
+        expect(err).toBeInstanceOf(ShopifyDefinitiveError);
+        expect(err.code).toBe('ACCESS_DENIED');
+    });
+});
+
+describe('missing mutation payloads and partial errors', () => {
+    it('InventoryAdjust with a null payload and no errors is unknown outcome', async () => {
+        const h = harness([json({ data: { inventoryAdjustQuantities: null } })]);
+        await expect(h.client.adjustAvailable(adjustArgs)).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    });
+
+    it('InventoryAdjust with a missing payload is unknown outcome', async () => {
+        const h = harness([json({ data: {} })]);
+        await expect(h.client.adjustAvailable(adjustArgs)).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    });
+
+    it('WebhookCreate with a null payload is unknown outcome', async () => {
+        const h = harness([json({ data: { webhookSubscriptionCreate: null } })]);
+        await expect(h.client.createInventoryWebhook('https://cb')).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    });
+
+    it('WebhookDelete with a null payload is unknown outcome', async () => {
+        const h = harness([json({ data: { webhookSubscriptionDelete: null } })]);
+        await expect(h.client.deleteWebhook('5')).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    });
+
+    it('InventoryAdjust with top-level errors AND a non-null payload is unknown outcome', async () => {
+        const h = harness([
+            json({
+                errors: [{ message: 'partial', extensions: { code: 'SOMETHING' } }],
+                data: { inventoryAdjustQuantities: { userErrors: [] } },
+            }),
+        ]);
+        await expect(h.client.adjustAvailable(adjustArgs)).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    });
+});
+
+describe('pagination guard and page retries', () => {
+    const page = (ids: number[], hasNext: boolean, cursor: string | null) =>
+        json({
+            data: {
+                locations: {
+                    nodes: ids.map((n) => ({ id: `gid://shopify/Location/${n}`, name: `L${n}` })),
+                    pageInfo: { hasNextPage: hasNext, endCursor: cursor },
+                },
+            },
+        });
+    const throttled = () => json({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }] });
+
+    it('listLocations follows pages until exhausted', async () => {
+        const h = harness([page([1], true, 'A'), page([2], false, null)]);
+        await expect(h.client.listLocations()).resolves.toEqual([
+            { id: '1', name: 'L1' },
+            { id: '2', name: 'L2' },
+        ]);
+    });
+
+    it('listWebhookSubscriptions follows pages until exhausted', async () => {
+        const wh = (id: number, hasNext: boolean, cursor: string | null) =>
+            json({
+                data: {
+                    webhookSubscriptions: {
+                        nodes: [{ id: `gid://shopify/WebhookSubscription/${id}`, topic: 'INVENTORY_LEVELS_UPDATE', uri: `https://x/${id}` }],
+                        pageInfo: { hasNextPage: hasNext, endCursor: cursor },
+                    },
+                },
+            });
+        const h = harness([wh(1, true, 'A'), wh(2, false, null)]);
+        const rows = await h.client.listWebhookSubscriptions();
+        expect(rows.map((r) => r.id)).toEqual(['1', '2']);
+    });
+
+    it('hasNextPage with a null endCursor throws unknown outcome', async () => {
+        const h = harness([page([1], true, null)]);
+        const err = await h.client.listLocations().catch((e) => e);
+        expect(err).toBeInstanceOf(ShopifyUnknownOutcomeError);
+        expect(err.message).toBe('Shopify pagination did not advance');
+    });
+
+    it('hasNextPage with a repeated cursor throws unknown outcome', async () => {
+        const h = harness([page([1], true, 'A'), page([2], true, 'A')]);
+        await expect(h.client.listLocations()).rejects.toThrow('Shopify pagination did not advance');
+    });
+
+    it('stops after 200 pages', async () => {
+        let n = 0;
+        const endless: Step = () => page([1], true, `C${n++}`);
+        const h = harness(Array.from({ length: 201 }, () => endless));
+        await expect(h.client.listLocations()).rejects.toThrow('Shopify pagination did not advance');
+        expect(h.gqlCalls()).toHaveLength(200);
+    });
+
+    it('retries a throttled page once with a 2000ms wait and returns both pages', async () => {
+        const sleep = vi.fn(async (_ms: number) => {});
+        const h = harness([page([1], true, 'A'), throttled(), page([2], false, null)]);
+        const client = createShopifyClient({ ...h.deps, sleep });
+        await expect(client.listLocations()).resolves.toHaveLength(2);
+        expect(sleep).toHaveBeenCalledTimes(1);
+        expect(sleep).toHaveBeenCalledWith(2000);
+    });
+
+    it('rejects retryable after four throttled attempts (3 waits of 2000, 4000, 6000)', async () => {
+        const sleep = vi.fn(async (_ms: number) => {});
+        const h = harness([throttled(), throttled(), throttled(), throttled()]);
+        const client = createShopifyClient({ ...h.deps, sleep });
+        await expect(client.listLocations()).rejects.toBeInstanceOf(ShopifyRetryableError);
+        expect(sleep.mock.calls.map((c) => c[0])).toEqual([2000, 4000, 6000]);
+    });
+
+    it('never retries a mutation inside the client', async () => {
+        const sleep = vi.fn(async (_ms: number) => {});
+        const h = harness([throttled()]);
+        const client = createShopifyClient({ ...h.deps, sleep });
+        await expect(client.adjustAvailable(adjustArgs)).rejects.toBeInstanceOf(ShopifyRetryableError);
+        expect(sleep).not.toHaveBeenCalled();
+        expect(h.gqlCalls()).toHaveLength(1);
     });
 });

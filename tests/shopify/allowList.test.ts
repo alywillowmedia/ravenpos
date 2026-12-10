@@ -38,6 +38,12 @@ const FORBIDDEN = [
     'productDelete',
     'productUpdate',
     'productVariantsBulkUpdate',
+    'productSet',
+    'productVariantsBulkDelete',
+    'productVariantDelete',
+    'productCreate',
+    'inventoryActivate',
+    'inventoryBulkToggleActivation',
 ];
 
 describe('Shopify allow-list (static scan of supabase/functions)', () => {
@@ -63,18 +69,25 @@ describe('Shopify allow-list (static scan of supabase/functions)', () => {
         expect(filesContaining('myshopify.com')).toContain(CLIENT_REL);
     });
 
-    it('GraphQL mutation names are a subset of InventoryAdjust, WebhookCreate, WebhookDelete', () => {
+    it('__runForTest appears nowhere under supabase/functions except the client', () => {
+        expect(filesContaining('__runForTest').filter((f) => f !== CLIENT_REL)).toEqual([]);
+    });
+
+    it('GraphQL mutation names are a subset of InventoryAdjust, WebhookCreate, WebhookDelete (no anonymous mutations)', () => {
         const allowed = new Set(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
-        const found = new Set<string>();
+        const violations: string[] = [];
         for (const f of files) {
-            for (const m of f.text.matchAll(/mutation\s+(\w+)/g)) found.add(m[1]);
+            for (const m of f.text.matchAll(/\bmutation\b\s*(\w*)/g)) {
+                // An empty name is an anonymous mutation: always a violation.
+                if (!allowed.has(m[1])) violations.push(`${f.rel}: mutation "${m[1]}"`);
+            }
         }
-        expect([...found].filter((n) => !allowed.has(n))).toEqual([]);
+        expect(violations).toEqual([]);
     });
 
     it('the client defines all three allowed mutations', () => {
         const client = files.find((f) => f.rel === CLIENT_REL)!;
-        const names = [...client.text.matchAll(/mutation\s+(\w+)/g)].map((m) => m[1]).sort();
+        const names = [...client.text.matchAll(/\bmutation\b\s*(\w*)/g)].map((m) => m[1]).sort();
         expect(names).toEqual(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
     });
 });

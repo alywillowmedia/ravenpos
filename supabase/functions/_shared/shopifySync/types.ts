@@ -27,11 +27,47 @@ export type ShopifyVariantRow = {
 
 export type InventoryLevel = { available: number; updatedAt: string };
 
-/** Throttled, HTTP 429, or a concurrent idempotent request: safe to retry later. */
-export class ShopifyRetryableError extends Error {}
+// Every error class optionally carries the first userError / extensions code so callers can log it.
+
+/** Throttled, HTTP 429, a concurrent idempotent request, or SERVICE_UNAVAILABLE: safe to retry later. */
+export class ShopifyRetryableError extends Error {
+    readonly code?: string;
+    constructor(message: string, code?: string) {
+        super(message);
+        this.code = code;
+    }
+}
 /** userErrors, bad credentials, or a 4xx other than 429: retrying will not help. */
-export class ShopifyDefinitiveError extends Error {}
+export class ShopifyDefinitiveError extends Error {
+    readonly code?: string;
+    constructor(message: string, code?: string) {
+        super(message);
+        this.code = code;
+    }
+}
 /** Network error, timeout, 5xx or unparseable body: the change may or may not have applied. */
-export class ShopifyUnknownOutcomeError extends Error {}
+export class ShopifyUnknownOutcomeError extends Error {
+    readonly code?: string;
+    constructor(message: string, code?: string) {
+        super(message);
+        this.code = code;
+    }
+}
 /** Granted scopes differ from ALLOWED_SCOPES. */
-export class ShopifyScopeError extends Error {}
+export class ShopifyScopeError extends Error {
+    readonly code?: string;
+    constructor(message: string, code?: string) {
+        super(message);
+        this.code = code;
+    }
+}
+/** Idempotency key problem (previous attempt failed, or key reused with different parameters): needs manual review. */
+export class ShopifyIdempotencyError extends Error {
+    readonly code: string;
+    constructor(message: string, code: string) {
+        super(message);
+        this.code = code;
+    }
+}
+
+export type AllowedOperation = (typeof ALLOWED_OPERATIONS)[number];
