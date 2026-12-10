@@ -85,6 +85,15 @@ export type SyncDb = {
     } | null>;
 };
 
+/** Error from a database call; `code` is the Postgres SQLSTATE when known (e.g. SHV01 = outbox row voided). */
+export class SyncDbError extends Error {
+    readonly code?: string;
+    constructor(message: string, code?: string) {
+        super(message);
+        this.code = code;
+    }
+}
+
 /** A row handed out by claim_shopify_outbox. */
 export type OutboxRow = {
     id: string;

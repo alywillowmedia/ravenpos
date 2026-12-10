@@ -1,45 +1,34 @@
 // Supabase Edge Function: shopify-sync-worker
 // Delivers queued quantity changes to Shopify. Called every minute by cron and
 // kicked by kick_shopify_sync_worker() (POST with `Authorization: Bearer <secret>`),
-// or by an admin user.
+// or by an admin user from the browser.
 
 import { corsHeaders } from '../_shared/cors.ts'
+import { parseBearer, secretMatches } from '../_shared/shopifySync/auth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
 import { createShopifyClient } from '../_shared/shopifySync/client.ts'
 import { runWorker } from '../_shared/shopifySync/worker.ts'
 
-const json = (body: unknown, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } })
-
-// Compares without early exit on content. An empty expected secret never matches.
-function secretMatches(provided: string, expected: string): boolean {
-    if (!expected) return false
-    const enc = new TextEncoder()
-    const a = enc.encode(provided)
-    const b = enc.encode(expected)
-    let diff = a.length ^ b.length
-    const len = Math.max(a.length, b.length)
-    for (let i = 0; i < len; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0)
-    return diff === 0
-}
+const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers })
 
 Deno.serve(async (req) => {
     if (req.method === 'OPTIONS') {
-        return new Response('ok', { headers: corsHeaders })
+        return new Response('ok', { headers })
+    }
+    if (req.method !== 'POST') {
+        return json({ error: 'Method not allowed' }, 405)
     }
 
     try {
-        const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-        const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
-        const cronSecret = Deno.env.get('SHOPIFY_SYNC_CRON_SECRET') ?? ''
+        // Reject a missing or empty token before touching Supabase.
+        const token = parseBearer(req.headers.get('Authorization'))
+        if (!token) return json({ error: 'Unauthorized' }, 401)
 
-        const authHeader = req.headers.get('Authorization')
-        if (!authHeader) return json({ error: 'Unauthorized' }, 401)
-        const token = authHeader.replace('Bearer ', '')
+        const adminClient = createServiceClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
 
-        const adminClient = createServiceClient(supabaseUrl, serviceKey)
-
-        let authorised = secretMatches(token, cronSecret)
+        // An unset or empty secret never matches.
+        let authorised = secretMatches(token, Deno.env.get('SHOPIFY_SYNC_CRON_SECRET'))
         if (!authorised) {
             // Admin user JWT, same check as manage-vendor.
             const { data: { user }, error: authError } = await adminClient.auth.getUser(token)
@@ -54,10 +43,12 @@ Deno.serve(async (req) => {
         }
         if (!authorised) return json({ error: 'Unauthorized' }, 401)
 
-        const db = createSyncDb(adminClient)
-        const config = await db.getConfig()
+        // Read the config once; the worker reuses it.
+        const baseDb = createSyncDb(adminClient)
+        const config = await baseDb.getConfig()
+        const db = { ...baseDb, getConfig: async () => config }
         if (!config) {
-            return json({ sent: 0, retried: 0, failed: 0, needsReview: 0, skipped: 'no_config' })
+            return json({ sent: 0, retried: 0, failed: 0, needsReview: 0, released: 0, errors: 0, skipped: 'no_config' })
         }
 
         const shopify = createShopifyClient({

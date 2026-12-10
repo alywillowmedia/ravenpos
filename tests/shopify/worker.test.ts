@@ -8,6 +8,7 @@ import {
     ShopifyRetryableError,
     ShopifyScopeError,
     ShopifyUnknownOutcomeError,
+    SyncDbError,
     type OutboxRow,
 } from '../../supabase/functions/_shared/shopifySync/types.ts';
 
@@ -50,6 +51,7 @@ function setup(opts: {
             if (fn === 'shopify_recent_alert_exists') return false;
             if (fn === 'fail_shopify_outbox') return 'pending';
             if (fn === 'complete_shopify_outbox') return { outcome: 'sent' };
+            if (fn === 'release_shopify_outbox') return 'pending';
             return null;
         }),
         insert: vi.fn(async (table: string, r: Record<string, unknown>) => {
@@ -95,7 +97,7 @@ describe('runWorker', () => {
             },
         });
         const res = await runWorker(t.deps);
-        expect(res).toMatchObject({ sent: 2, retried: 0, failed: 0, needsReview: 0, skipped: null });
+        expect(res).toMatchObject({ sent: 2, retried: 0, failed: 0, needsReview: 0, released: 0, errors: 0, skipped: null });
         expect(t.shopify.adjustAvailable).toHaveBeenNthCalledWith(1, { inventoryItemId: 'inv-a', locationId: 'loc-1', delta: -1, idempotencyKey: 'a' });
         expect(t.shopify.adjustAvailable).toHaveBeenNthCalledWith(2, { inventoryItemId: 'inv-b', locationId: 'loc-1', delta: -1, idempotencyKey: 'b' });
         expect(t.callsTo('complete_shopify_outbox').map((c) => c.args)).toEqual([
@@ -157,8 +159,8 @@ describe('runWorker', () => {
         expect(t.inserts.map((i) => i.row.kind)).toEqual(['outbox_failed']);
     });
 
-    it('idempotency errors and non-Shopify errors map to unknown', async () => {
-        for (const err of [new ShopifyIdempotencyError('prev failed', 'IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED'), new Error('bug'), 'a string']) {
+    it('non-Shopify errors map to unknown', async () => {
+        for (const err of [new Error('bug'), 'a string']) {
             const t = setup({
                 batches: [[row('a')]],
                 shopify: { adjustAvailable: vi.fn(async () => { throw err; }) },
@@ -166,12 +168,55 @@ describe('runWorker', () => {
             await runWorker(t.deps);
             expect(t.callsTo('fail_shopify_outbox')[0].args?.p_kind).toBe('unknown');
         }
+    });
+
+    it('idempotency errors map to review, carry the code, and alert when the row needs review', async () => {
         const t = setup({
             batches: [[row('a')]],
             shopify: { adjustAvailable: vi.fn(async () => { throw new ShopifyIdempotencyError('x', 'IDEMPOTENCY_KEY_PARAMETER_MISMATCH'); }) },
+            rpc: (fn) => (fn === 'fail_shopify_outbox' ? 'needs_review' : undefined),
         });
-        await runWorker(t.deps);
-        expect(t.callsTo('fail_shopify_outbox')[0].args?.p_error).toBe('[IDEMPOTENCY_KEY_PARAMETER_MISMATCH] x');
+        const res = await runWorker(t.deps);
+        expect(t.callsTo('fail_shopify_outbox')[0].args).toEqual({ p_id: 'a', p_error: '[IDEMPOTENCY_KEY_PARAMETER_MISMATCH] x', p_kind: 'review' });
+        expect(res.needsReview).toBe(1);
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['outbox_needs_review']);
+    });
+
+    it('a retryable error whose row comes back needs_review raises an alert', async () => {
+        const t = setup({
+            batches: [[row('a')]],
+            shopify: { adjustAvailable: vi.fn(async () => { throw new ShopifyRetryableError('throttled'); }) },
+            rpc: (fn) => (fn === 'fail_shopify_outbox' ? 'needs_review' : undefined),
+        });
+        const res = await runWorker(t.deps);
+        expect(res.needsReview).toBe(1);
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['outbox_needs_review']);
+    });
+
+    it.each(['unknown', 'review'] as const)('a %s failure that finds the row voided is treated like voided-on-complete', async (kind) => {
+        const err = kind === 'review' ? new ShopifyIdempotencyError('x', 'IDEMPOTENCY_PREVIOUS_ATTEMPT_FAILED') : new ShopifyUnknownOutcomeError('timeout');
+        const t = setup({
+            batches: [[row('a')]],
+            shopify: { adjustAvailable: vi.fn(async () => { throw err; }) },
+            rpc: (fn) => (fn === 'fail_shopify_outbox' ? 'voided' : undefined),
+        });
+        const res = await runWorker(t.deps);
+        expect(res.needsReview).toBe(1);
+        expect(t.inserts).toHaveLength(1);
+        expect(t.inserts[0].row.kind).toBe('outbox_needs_review');
+        expect(t.inserts[0].row.detail).toMatchObject({ outboxId: 'a', delta: -1 });
+        expect(JSON.stringify(t.inserts[0].row.detail)).toMatch(/cancelled/);
+    });
+
+    it('a definitive failure that finds the row voided raises nothing', async () => {
+        const t = setup({
+            batches: [[row('a')]],
+            shopify: { adjustAvailable: vi.fn(async () => { throw new ShopifyDefinitiveError('x'); }) },
+            rpc: (fn) => (fn === 'fail_shopify_outbox' ? 'voided' : undefined),
+        });
+        const res = await runWorker(t.deps);
+        expect(res.needsReview).toBe(0);
+        expect(t.inserts).toEqual([]);
     });
 
     it('truncates the error passed to fail_shopify_outbox to 500 characters', async () => {
@@ -226,7 +271,7 @@ describe('runWorker', () => {
     it('paused config makes no Shopify calls', async () => {
         const t = setup({ cfg: { ...config, syncPaused: true }, batches: [[row('a')]] });
         const res = await runWorker(t.deps);
-        expect(res).toEqual({ sent: 0, retried: 0, failed: 0, needsReview: 0, skipped: 'paused' });
+        expect(res).toEqual({ sent: 0, retried: 0, failed: 0, needsReview: 0, released: 0, errors: 0, skipped: 'paused' });
         expect(t.shopify.assertScopes).not.toHaveBeenCalled();
         expect(t.shopify.adjustAvailable).not.toHaveBeenCalled();
         expect(t.callsTo('claim_shopify_outbox')).toEqual([]);
@@ -257,7 +302,59 @@ describe('runWorker', () => {
         expect(t.shopify.adjustAvailable).toHaveBeenCalledTimes(1);
         expect(t.shopify.adjustAvailable).toHaveBeenCalledWith(expect.objectContaining({ idempotencyKey: 'fresh' }));
         expect(res.sent).toBe(1);
+        expect(res.released).toBe(1);
+        expect(t.callsTo('release_shopify_outbox')[0].args).toEqual({ p_id: 'stale', p_claimed_at: new Date(NOW - 91_000).toISOString() });
         expect(t.callsTo('fail_shopify_outbox')).toEqual([]);
+    });
+
+    it('releases rows when the local clock is far ahead of claimed_at (skewed edge clock), sending none', async () => {
+        const old = new Date(NOW - 10 * 60_000).toISOString();
+        const t = setup({ batches: [[row('a', { claimed_at: old }), row('b', { claimed_at: old })]] });
+        const res = await runWorker(t.deps);
+        expect(t.shopify.adjustAvailable).not.toHaveBeenCalled();
+        expect(res).toMatchObject({ sent: 0, released: 2 });
+        expect(t.callsTo('fail_shopify_outbox')).toEqual([]);
+    });
+
+    it('releases a row when more than 90 s of local time passed since the claim returned', async () => {
+        // claimed_at is null so only the local measure applies; the first send takes 91 s.
+        let t0 = NOW;
+        const t = setup({
+            batches: [[row('a', { claimed_at: null }), row('b', { claimed_at: null })]],
+            now: () => t0,
+            shopify: { adjustAvailable: vi.fn(async () => { t0 += 91_000; }) },
+        });
+        const res = await runWorker(t.deps);
+        expect(res).toMatchObject({ sent: 1, released: 1 });
+        expect(t.shopify.adjustAvailable).toHaveBeenCalledTimes(1);
+    });
+
+    it('a null claimed_at is sent using only the local stale measure', async () => {
+        const t = setup({ batches: [[row('a', { claimed_at: null })]] });
+        const res = await runWorker(t.deps);
+        expect(res.sent).toBe(1);
+        expect(res.released).toBe(0);
+    });
+
+    it('treats a null claim result as empty', async () => {
+        const t = setup({ rpc: (fn) => (fn === 'claim_shopify_outbox' ? null : undefined) });
+        const res = await runWorker(t.deps);
+        expect(res).toMatchObject({ sent: 0, released: 0, errors: 0, skipped: null });
+    });
+
+    it('when the budget runs out mid-batch, releases the rest, sends none of them, and never fails them', async () => {
+        let t0 = NOW;
+        const t = setup({
+            batches: [[row('a'), row('b'), row('c')], [row('d')]],
+            now: () => t0,
+            shopify: { adjustAvailable: vi.fn(async () => { t0 += 46_000; }) },
+        });
+        const res = await runWorker(t.deps);
+        expect(res).toMatchObject({ sent: 1, released: 2 });
+        expect(t.shopify.adjustAvailable).toHaveBeenCalledTimes(1);
+        expect(t.callsTo('release_shopify_outbox').map((c) => c.args?.p_id)).toEqual(['b', 'c']);
+        expect(t.callsTo('fail_shopify_outbox')).toEqual([]);
+        expect(t.callsTo('claim_shopify_outbox')).toHaveLength(1);
     });
 
     it('sends a row claimed exactly 90 seconds ago', async () => {
@@ -279,6 +376,51 @@ describe('runWorker', () => {
         expect(t.inserts[0].row.kind).toBe('outbox_needs_review');
         expect(t.inserts[0].row.detail).toMatchObject({ outboxId: 'a', delta: -1 });
         expect(JSON.stringify(t.inserts[0].row.detail)).toMatch(/cancelled/);
+    });
+
+    it('detects a voided row by SQLSTATE SHV01 even when the message differs', async () => {
+        const t = setup({
+            batches: [[row('a'), row('b')]],
+            rpc: (fn, args) => {
+                if (fn === 'complete_shopify_outbox' && args?.p_id === 'a') throw new SyncDbError('something else entirely', 'SHV01');
+                return undefined;
+            },
+        });
+        const res = await runWorker(t.deps);
+        expect(res).toMatchObject({ sent: 1, needsReview: 1, errors: 0 });
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['outbox_needs_review']);
+    });
+
+    it('counts non-voided complete and fail RPC failures and raises one summary alert', async () => {
+        const t = setup({
+            batches: [[row('a'), row('b'), row('c')]],
+            shopify: {
+                adjustAvailable: vi.fn(async (a: { idempotencyKey: string }) => {
+                    if (a.idempotencyKey === 'c') throw new ShopifyDefinitiveError('nope');
+                }),
+            },
+            rpc: (fn, args) => {
+                if (fn === 'complete_shopify_outbox' && args?.p_id === 'a') throw new SyncDbError('connection reset', '08006');
+                if (fn === 'fail_shopify_outbox') throw new Error('db down');
+                return undefined;
+            },
+        });
+        const res = await runWorker(t.deps);
+        expect(res).toMatchObject({ sent: 1, errors: 2 });
+        const alerts = t.inserts.filter((i) => i.row.kind === 'outbox_failed');
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].row.detail).toEqual({ errors: 2, firstError: 'connection reset' });
+    });
+
+    it('emails at most once per alert kind per run; later alerts are inserted without an email', async () => {
+        const t = setup({
+            batches: [[row('a'), row('b')]],
+            shopify: { adjustAvailable: vi.fn(async () => { throw new ShopifyUnknownOutcomeError('timeout'); }) },
+            rpc: (fn) => (fn === 'fail_shopify_outbox' ? 'needs_review' : undefined),
+        });
+        await runWorker(t.deps);
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['outbox_needs_review', 'outbox_needs_review']);
+        expect(t.emails).toHaveLength(1);
     });
 
     it('an RPC exception on one row does not abort the batch', async () => {
@@ -327,7 +469,7 @@ describe('runWorker', () => {
         const res = await runWorker(t.deps);
         expect(res.sent).toBe(2);
         expect(t.callsTo('claim_shopify_outbox')).toHaveLength(3);
-        expect(t.callsTo('claim_shopify_outbox')[0].args).toEqual({ p_limit: 20 });
+        expect(t.callsTo('claim_shopify_outbox')[0].args).toEqual({ p_limit: 5 });
     });
 
     it('stops after a batch in which every row failed retryably', async () => {
@@ -396,6 +538,28 @@ describe('raiseAlert', () => {
         const m = mk({ rpc: async () => true });
         await raiseAlert(m.deps, 'outbox_failed', {});
         expect(m.db.rpc).toHaveBeenCalledWith('shopify_recent_alert_exists', { p_kind: 'outbox_failed' });
+        expect(m.inserts).toHaveLength(1);
+        expect(m.sendEmail).not.toHaveBeenCalled();
+    });
+
+    it('inserts before it emails', async () => {
+        const order: string[] = [];
+        const m = mk({ sendEmail: async () => { order.push('email'); } });
+        m.db.insert.mockImplementation(async () => { order.push('insert'); });
+        await raiseAlert(m.deps, 'outbox_failed', {});
+        expect(order).toEqual(['insert', 'email']);
+    });
+
+    it('still emails when the insert throws, then rethrows the insert error', async () => {
+        const m = mk();
+        m.db.insert.mockImplementation(async () => { throw new Error('insert failed'); });
+        await expect(raiseAlert(m.deps, 'outbox_failed', {})).rejects.toThrow('insert failed');
+        expect(m.sendEmail).toHaveBeenCalledTimes(1);
+    });
+
+    it('skipEmail inserts without checking dedupe or emailing', async () => {
+        const m = mk();
+        await raiseAlert(m.deps, 'outbox_failed', { a: 1 }, { skipEmail: true });
         expect(m.inserts).toHaveLength(1);
         expect(m.sendEmail).not.toHaveBeenCalled();
     });

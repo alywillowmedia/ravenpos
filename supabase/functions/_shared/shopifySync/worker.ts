@@ -2,6 +2,7 @@ import { raiseAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import {
     ShopifyDefinitiveError,
+    ShopifyIdempotencyError,
     ShopifyRetryableError,
     ShopifyScopeError,
     type OutboxRow,
@@ -15,21 +16,30 @@ export type WorkerResult = {
     retried: number;
     failed: number;
     needsReview: number;
+    released: number;
+    errors: number;
     skipped: 'paused' | 'no_config' | 'scope' | null;
 };
 
-const BATCH_SIZE = 20;
+const BATCH_SIZE = 5;
 const BUDGET_MS = 45_000;
 const STALE_CLAIM_MS = 90_000;
 const MAX_ERROR_CHARS = 500;
+const VOIDED_SQLSTATE = 'SHV01';
 
-type FailKind = 'retryable' | 'definitive' | 'unknown';
+type FailKind = 'retryable' | 'definitive' | 'unknown' | 'review';
 
 function classify(e: unknown): FailKind {
     if (e instanceof ShopifyRetryableError) return 'retryable';
     if (e instanceof ShopifyDefinitiveError) return 'definitive';
-    // Unknown-outcome, idempotency and anything unrecognised go to manual review.
+    // A key problem cannot fix itself by retrying: straight to manual review.
+    if (e instanceof ShopifyIdempotencyError) return 'review';
+    // Unknown-outcome and anything unrecognised: the change may have applied.
     return 'unknown';
+}
+
+function errorMessage(e: unknown): string {
+    return e instanceof Error ? e.message : 'unknown error';
 }
 
 function describeError(e: unknown): string {
@@ -39,30 +49,48 @@ function describeError(e: unknown): string {
     return text.slice(0, MAX_ERROR_CHARS);
 }
 
-function logError(what: string, e: unknown): void {
-    console.error(`shopify worker: ${what}:`, e instanceof Error ? e.message : 'unknown error');
+function isVoidedError(e: unknown): boolean {
+    const code = e && typeof e === 'object' && 'code' in e ? (e as { code?: unknown }).code : undefined;
+    if (code === VOIDED_SQLSTATE) return true;
+    // Fallback for callers that lose the code.
+    return /voided/i.test(errorMessage(e));
 }
 
-async function safeAlert(deps: WorkerDeps, kind: string, detail: Record<string, unknown>): Promise<void> {
-    try {
-        await raiseAlert(deps.alerts, kind, detail);
-    } catch (e) {
-        logError(`could not raise ${kind} alert`, e);
-    }
+function logError(what: string, e: unknown): void {
+    console.error(`shopify worker: ${what}:`, errorMessage(e));
 }
 
 export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
-    const result: WorkerResult = { sent: 0, retried: 0, failed: 0, needsReview: 0, skipped: null };
+    const result: WorkerResult = { sent: 0, retried: 0, failed: 0, needsReview: 0, released: 0, errors: 0, skipped: null };
 
     const config = await deps.db.getConfig();
     if (!config) return { ...result, skipped: 'no_config' };
     if (config.syncPaused) return { ...result, skipped: 'paused' };
 
+    // One email per alert kind per run; later alerts of that kind are still recorded.
+    const emailed = new Set<string>();
+    async function alert(kind: string, detail: Record<string, unknown>): Promise<void> {
+        const skipEmail = emailed.has(kind);
+        emailed.add(kind);
+        try {
+            await raiseAlert(deps.alerts, kind, detail, { skipEmail });
+        } catch (e) {
+            logError(`could not raise ${kind} alert`, e);
+        }
+    }
+
+    let firstError: string | null = null;
+    function recordError(what: string, e: unknown): void {
+        result.errors++;
+        firstError ??= errorMessage(e);
+        logError(what, e);
+    }
+
     try {
         await deps.shopify.assertScopes();
     } catch (e) {
         if (!(e instanceof ShopifyScopeError)) throw e;
-        await safeAlert(deps, 'scope_check_failed', { message: describeError(e) });
+        await alert('scope_check_failed', { message: describeError(e) });
         try {
             await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: 'Unexpected Shopify permissions' });
         } catch (pauseErr) {
@@ -71,10 +99,29 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
         return { ...result, skipped: 'scope' };
     }
 
+    // Hands an unsent claim back so it is not stranded as `sending` (which the database
+    // would later requeue with the unknown-outcome flag although nothing was sent).
+    async function release(row: OutboxRow): Promise<void> {
+        try {
+            const status = await deps.db.rpc<string>('release_shopify_outbox', { p_id: row.id, p_claimed_at: row.claimed_at });
+            if (status === 'pending') result.released++;
+        } catch (e) {
+            recordError(`could not release outbox row ${row.id}`, e);
+        }
+    }
+
+    const voidedAlert = (row: OutboxRow) =>
+        alert('outbox_needs_review', {
+            outboxId: row.id,
+            delta: row.delta,
+            message: 'Shopify received a change RavenPOS has since cancelled',
+        });
+
     const started = deps.now();
     let firstClaim = true;
+    let outOfTime = false;
 
-    while (deps.now() - started < BUDGET_MS) {
+    while (!outOfTime && deps.now() - started < BUDGET_MS) {
         let rows: OutboxRow[];
         try {
             rows = (await deps.db.rpc<OutboxRow[] | null>('claim_shopify_outbox', { p_limit: BATCH_SIZE })) ?? [];
@@ -86,15 +133,27 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
         }
         firstClaim = false;
         if (rows.length === 0) break;
+        const claimReturnedAt = deps.now();
 
         let allRetryable = true;
 
         // Sequential on purpose: Shopify's rate limit and per-item ordering both prefer it.
-        for (const row of rows) {
+        for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+
+            if (deps.now() - started >= BUDGET_MS) {
+                outOfTime = true;
+                for (const rest of rows.slice(i)) await release(rest);
+                break;
+            }
+
             const claimedAt = row.claimed_at ? Date.parse(row.claimed_at) : NaN;
-            if (Number.isFinite(claimedAt) && deps.now() - claimedAt > STALE_CLAIM_MS) {
-                // The database requeues stale rows; another run may already hold this one.
+            const staleByDb = Number.isFinite(claimedAt) && deps.now() - claimedAt > STALE_CLAIM_MS;
+            const staleLocally = deps.now() - claimReturnedAt > STALE_CLAIM_MS;
+            if (staleByDb || staleLocally) {
+                // Another run may already hold this row, or soon will: do not send it.
                 allRetryable = false;
+                await release(row);
                 continue;
             }
 
@@ -117,22 +176,22 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
                 if (kind !== 'retryable') allRetryable = false;
                 const error = describeError(sendError);
                 try {
-                    const status = await deps.db.rpc<string>('fail_shopify_outbox', {
-                        p_id: row.id,
-                        p_error: error,
-                        p_kind: kind,
-                    });
+                    const status = await deps.db.rpc<string>('fail_shopify_outbox', { p_id: row.id, p_error: error, p_kind: kind });
                     if (status === 'failed') {
                         result.failed++;
-                        await safeAlert(deps, 'outbox_failed', { outboxId: row.id, delta: row.delta, attempts: row.attempts, error });
+                        await alert('outbox_failed', { outboxId: row.id, delta: row.delta, attempts: row.attempts, error });
                     } else if (status === 'needs_review') {
                         result.needsReview++;
-                        await safeAlert(deps, 'outbox_needs_review', { outboxId: row.id, delta: row.delta, attempts: row.attempts, error });
+                        await alert('outbox_needs_review', { outboxId: row.id, delta: row.delta, attempts: row.attempts, error });
+                    } else if (status === 'voided' && (kind === 'unknown' || kind === 'review')) {
+                        // The change may have reached Shopify although RavenPOS cancelled it.
+                        result.needsReview++;
+                        await voidedAlert(row);
                     } else if (status === 'pending') {
                         result.retried++;
                     }
                 } catch (e) {
-                    logError(`could not record failure for outbox row ${row.id}`, e);
+                    recordError(`could not record failure for outbox row ${row.id}`, e);
                 }
                 continue;
             }
@@ -160,21 +219,21 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
                 });
                 result.sent++;
             } catch (e) {
-                if (/voided/i.test(e instanceof Error ? e.message : '')) {
+                if (isVoidedError(e)) {
                     result.needsReview++;
-                    await safeAlert(deps, 'outbox_needs_review', {
-                        outboxId: row.id,
-                        delta: row.delta,
-                        message: 'Shopify received a change RavenPOS has since cancelled',
-                    });
+                    await voidedAlert(row);
                 } else {
-                    logError(`could not complete outbox row ${row.id}`, e);
+                    recordError(`could not complete outbox row ${row.id}`, e);
                 }
             }
         }
 
         // Every row failed retryably: stop rather than hammer Shopify; the next cron run continues.
         if (allRetryable) break;
+    }
+
+    if (result.errors > 0) {
+        await alert('outbox_failed', { errors: result.errors, firstError });
     }
 
     return result;

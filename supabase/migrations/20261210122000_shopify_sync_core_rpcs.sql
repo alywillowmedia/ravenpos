@@ -276,7 +276,7 @@ BEGIN
     RETURN jsonb_build_object('outcome', 'already_sent');
   END IF;
   IF v_row.status = 'voided' THEN
-    RAISE EXCEPTION 'Outbox row is voided: %', p_id;
+    RAISE EXCEPTION 'Outbox row is voided: %', p_id USING ERRCODE = 'SHV01';
   END IF;
 
   -- Mark sent BEFORE applying so the completing row is neither in flight nor
@@ -317,7 +317,7 @@ DECLARE
   v_expired boolean;
   v_status text;
 BEGIN
-  IF p_kind IS NULL OR p_kind NOT IN ('retryable', 'definitive', 'unknown') THEN
+  IF p_kind IS NULL OR p_kind NOT IN ('retryable', 'definitive', 'unknown', 'review') THEN
     RAISE EXCEPTION 'Invalid failure kind: %', p_kind;
   END IF;
 
@@ -330,6 +330,14 @@ BEGIN
   -- requeued, completed or voided meanwhile must not undo that outcome.
   IF v_row.status <> 'sending' THEN
     RETURN v_row.status;
+  END IF;
+
+  -- 'review': retrying cannot help (e.g. an idempotency key problem); a person must look.
+  IF p_kind = 'review' THEN
+    UPDATE public.shopify_outbox
+    SET status = 'needs_review', last_error = p_error, had_unknown_outcome = TRUE
+    WHERE id = p_id;
+    RETURN 'needs_review';
   END IF;
 
   v_unknown := v_row.had_unknown_outcome OR p_kind = 'unknown';
@@ -357,6 +365,42 @@ BEGIN
   WHERE id = p_id;
 
   RETURN v_status;
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
+-- Give back a claim that was never sent (worker out of time, or claim went stale
+-- locally). Acts only on the exact claim it was handed. Returns the resulting status.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.release_shopify_outbox(p_id uuid, p_claimed_at timestamptz)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_row public.shopify_outbox%ROWTYPE;
+  v_attempts integer;
+BEGIN
+  SELECT * INTO v_row FROM public.shopify_outbox WHERE id = p_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Outbox row not found: %', p_id;
+  END IF;
+
+  IF v_row.status <> 'sending' OR v_row.claimed_at IS DISTINCT FROM p_claimed_at THEN
+    RETURN v_row.status;
+  END IF;
+
+  v_attempts := GREATEST(v_row.attempts - 1, 0);
+  UPDATE public.shopify_outbox
+  SET status = 'pending',
+      next_attempt_at = now(),
+      claimed_at = NULL,
+      attempts = v_attempts,
+      first_attempt_at = CASE WHEN v_attempts = 0 THEN NULL ELSE first_attempt_at END
+  WHERE id = p_id;
+
+  RETURN 'pending';
 END;
 $$;
 
@@ -490,6 +534,7 @@ REVOKE ALL ON FUNCTION public.shopify_outbox_housekeeping() FROM PUBLIC, anon, a
 REVOKE ALL ON FUNCTION public.claim_shopify_outbox(integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.complete_shopify_outbox(uuid, integer, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.fail_shopify_outbox(uuid, text, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.release_shopify_outbox(uuid, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_reconcile_candidates(jsonb) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_sync_status() FROM PUBLIC, anon, authenticated;
 
@@ -500,6 +545,7 @@ GRANT EXECUTE ON FUNCTION public.shopify_outbox_housekeeping() TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_shopify_outbox(integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.complete_shopify_outbox(uuid, integer, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.fail_shopify_outbox(uuid, text, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.release_shopify_outbox(uuid, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_reconcile_candidates(jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_sync_status() TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_sync_status() TO authenticated;

@@ -418,8 +418,8 @@ SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e4'
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE id::text LIKE 'c4000000-0000-0000-0000-0000000000e%' AND status = 'sent'), 5,
   'all four plus the already-sent row are sent');
 SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e5', NULL, NULL))->>'outcome', 'already_sent', 'complete sent is already_sent');
-SELECT throws_ok($$SELECT public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e6', NULL, NULL)$$, 'P0001',
-  'Outbox row is voided: c4000000-0000-0000-0000-0000000000e6', 'complete voided is refused');
+SELECT throws_ok($$SELECT public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e6', NULL, NULL)$$, 'SHV01',
+  'Outbox row is voided: c4000000-0000-0000-0000-0000000000e6', 'complete voided is refused with SQLSTATE SHV01');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000e6'), 'voided', 'voided stays voided');
 SELECT is(public.shopify_undelivered_delta(:'item_e'::uuid), 0, 'completed rows no longer undelivered');
 
@@ -540,6 +540,50 @@ RESET ROLE;
 SELECT is((SELECT s->>'last_push_at' FROM st2), NULL, 'last_push_at null when nothing sent');
 SELECT is((SELECT s->>'last_webhook_at' FROM st2), NULL, 'last_webhook_at null when no events');
 SELECT is((SELECT s->>'last_reconcile_at' FROM st2), NULL, 'last_reconcile_at null when none');
+
+
+-- ---------------------------------------------------------------------------
+-- release_shopify_outbox and the 'review' failure kind.
+-- ---------------------------------------------------------------------------
+SELECT has_function('public', 'release_shopify_outbox', ARRAY['uuid','timestamp with time zone'], 'release exists');
+SELECT is(has_function_privilege('anon', 'public.release_shopify_outbox(uuid,timestamptz)', 'EXECUTE'), FALSE, 'anon cannot execute release');
+SELECT is(has_function_privilege('authenticated', 'public.release_shopify_outbox(uuid,timestamptz)', 'EXECUTE'), FALSE, 'authenticated cannot execute release');
+SELECT is(has_function_privilege('service_role', 'public.release_shopify_outbox(uuid,timestamptz)', 'EXECUTE'), TRUE, 'service_role can execute release');
+
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, claimed_at, had_unknown_outcome) VALUES
+  ('c4000000-0000-0000-0000-0000000001a1', :'item_e', 'inv-E', -1, 'sending', 1, '2026-12-04 00:00:00+00', '2026-12-04 00:00:05+00', TRUE),
+  ('c4000000-0000-0000-0000-0000000001a2', :'item_e', 'inv-E', -1, 'sending', 3, '2026-12-04 00:00:00+00', '2026-12-04 00:00:05+00', FALSE),
+  ('c4000000-0000-0000-0000-0000000001a3', :'item_e', 'inv-E', -1, 'sending', 2, '2026-12-04 00:00:00+00', '2026-12-04 00:00:05+00', FALSE),
+  ('c4000000-0000-0000-0000-0000000001a4', :'item_e', 'inv-E', -1, 'pending', 2, '2026-12-04 00:00:00+00', NULL, FALSE),
+  ('c4000000-0000-0000-0000-0000000001a5', :'item_e', 'inv-E', -1, 'sent', 2, '2026-12-04 00:00:00+00', '2026-12-04 00:00:05+00', FALSE);
+SELECT is(public.release_shopify_outbox('c4000000-0000-0000-0000-0000000001a1', '2026-12-04 00:00:05+00'), 'pending', 'release returns pending');
+SELECT is((SELECT status || '/' || attempts || '/' || COALESCE(first_attempt_at::text, 'null') || '/' || COALESCE(claimed_at::text, 'null') FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a1'),
+  'pending/0/null/null', 'release: attempts 1 -> 0, first_attempt_at and claimed_at cleared');
+SELECT is((SELECT had_unknown_outcome FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a1'), TRUE, 'release leaves had_unknown_outcome untouched');
+SELECT ok((SELECT next_attempt_at <= now() FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a1'), 'released row is due immediately');
+SELECT is(public.release_shopify_outbox('c4000000-0000-0000-0000-0000000001a2', '2026-12-04 00:00:05+00'), 'pending', 'release of attempts 3 returns pending');
+SELECT is((SELECT attempts FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a2'), 2, 'attempts 3 -> 2');
+SELECT is((SELECT first_attempt_at FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a2'), '2026-12-04 00:00:00+00'::timestamptz, 'first_attempt_at kept when attempts stay above 0');
+SELECT is(public.release_shopify_outbox('c4000000-0000-0000-0000-0000000001a3', '2026-12-04 00:09:00+00'), 'sending', 'wrong claimed_at: no change');
+SELECT is((SELECT attempts FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a3'), 2, 'wrong claimed_at leaves attempts');
+SELECT is(public.release_shopify_outbox('c4000000-0000-0000-0000-0000000001a4', NULL), 'pending', 'pending row: unchanged status');
+SELECT is((SELECT attempts FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a4'), 2, 'pending row attempts unchanged');
+SELECT is(public.release_shopify_outbox('c4000000-0000-0000-0000-0000000001a5', '2026-12-04 00:00:05+00'), 'sent', 'sent row: unchanged status');
+SELECT is((SELECT attempts FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001a5'), 2, 'sent row attempts unchanged');
+
+-- 'review' kind.
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at) VALUES
+  ('c4000000-0000-0000-0000-0000000001b1', :'item_e', 'inv-E', -1, 'sending', 1, now()),
+  ('c4000000-0000-0000-0000-0000000001b2', :'item_e', 'inv-E', -1, 'voided', 1, now()),
+  ('c4000000-0000-0000-0000-0000000001b3', :'item_e', 'inv-E', -1, 'pending', 1, now());
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000001b1', 'idem', 'review'), 'needs_review', 'review kind goes straight to needs_review');
+SELECT is((SELECT had_unknown_outcome::text || '/' || last_error FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000001b1'), 'true/idem', 'review sets had_unknown_outcome and last_error');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000001b2', 'idem', 'review'), 'voided', 'review on voided returns voided');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000001b3', 'idem', 'review'), 'pending', 'review on non-sending row changes nothing');
+SELECT throws_ok($$SELECT public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000001b3', 'x', 'bogus')$$, 'P0001', 'Invalid failure kind: bogus', 'unknown kind still raises');
+DELETE FROM public.shopify_outbox;
 
 SELECT * FROM finish();
 ROLLBACK;

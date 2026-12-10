@@ -4,24 +4,42 @@ export type AlertDeps = { db: SyncDb; sendEmail: (subject: string, text: string)
 
 /**
  * Records an alert, then emails it unless an unacknowledged alert of the same kind
- * was created in the last hour. Never throws for email or dedupe failures.
+ * was created in the last hour (or opts.skipEmail). Email and dedupe failures never throw.
+ * If the insert fails the email is still attempted, then the insert error is rethrown.
  * `detail` must be JSON-serialisable and must not contain secrets.
  */
-export async function raiseAlert(deps: AlertDeps, kind: string, detail: Record<string, unknown>): Promise<void> {
+export async function raiseAlert(
+    deps: AlertDeps,
+    kind: string,
+    detail: Record<string, unknown>,
+    opts?: { skipEmail?: boolean },
+): Promise<void> {
     let recent = false;
-    try {
-        recent = (await deps.db.rpc<boolean>('shopify_recent_alert_exists', { p_kind: kind })) === true;
-    } catch (e) {
-        // Fail open: better a duplicate email than a missing one.
-        console.error('shopify alert dedupe check failed:', e instanceof Error ? e.message : 'unknown error');
+    if (!opts?.skipEmail) {
+        try {
+            recent = (await deps.db.rpc<boolean>('shopify_recent_alert_exists', { p_kind: kind })) === true;
+        } catch (e) {
+            // Fail open: better a duplicate email than a missing one.
+            console.error('shopify alert dedupe check failed:', e instanceof Error ? e.message : 'unknown error');
+        }
     }
 
-    await deps.db.insert('shopify_sync_alerts', { kind, detail });
-
-    if (recent) return;
+    let insertError: unknown = null;
+    let insertFailed = false;
     try {
-        await deps.sendEmail(`RavenPOS Shopify sync: ${kind}`, `${kind}\n\n${JSON.stringify(detail, null, 2)}`);
+        await deps.db.insert('shopify_sync_alerts', { kind, detail });
     } catch (e) {
-        console.error('shopify alert email failed:', e instanceof Error ? e.message : 'unknown error');
+        insertFailed = true;
+        insertError = e;
     }
+
+    if (!recent && !opts?.skipEmail) {
+        try {
+            await deps.sendEmail(`RavenPOS Shopify sync: ${kind}`, `${kind}\n\n${JSON.stringify(detail, null, 2)}`);
+        } catch (e) {
+            console.error('shopify alert email failed:', e instanceof Error ? e.message : 'unknown error');
+        }
+    }
+
+    if (insertFailed) throw insertError;
 }
