@@ -38,6 +38,8 @@ DECLARE
   c_consignor constant uuid := '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
   v_item public.items%ROWTYPE;
   v_new integer;
+  v_has_sending boolean;
+  v_undelivered integer;
   v_prev_origin text;
   v_direction text;
 BEGIN
@@ -66,14 +68,21 @@ BEGIN
     RETURN jsonb_build_object('outcome', 'stale');
   END IF;
 
-  IF p_source = 'webhook' AND EXISTS (
-    SELECT 1 FROM public.shopify_outbox
-    WHERE item_id = v_item.id AND status = 'sending'
-  ) THEN
+  -- One statement (one snapshot) for both facts, after the item row lock. A row in
+  -- flight is not in the undelivered sum, so applying now could drop its delta: defer,
+  -- except for 'worker', whose completing row was marked sent first and (claim hands out
+  -- one in-flight row per inventory item) is the item's only in-flight row.
+  SELECT COALESCE(bool_or(status = 'sending'), false),
+         COALESCE(SUM(delta) FILTER (WHERE status IN ('pending', 'failed', 'needs_review')), 0)::integer
+  INTO v_has_sending, v_undelivered
+  FROM public.shopify_outbox
+  WHERE item_id = v_item.id;
+
+  IF v_has_sending AND p_source <> 'worker' THEN
     RETURN jsonb_build_object('outcome', 'deferred');
   END IF;
 
-  v_new := p_available + public.shopify_undelivered_delta(v_item.id);
+  v_new := p_available + v_undelivered;
 
   -- Mark the write as Shopify-originated only around this one UPDATE.
   v_prev_origin := COALESCE(current_setting('ravenpos.sync_origin', true), '');
@@ -86,6 +95,7 @@ BEGIN
       last_synced_at = now()
   WHERE id = v_item.id
     AND consignor_id = c_consignor;
+  -- '' is equivalent to unset: every reader COALESCEs the setting to ''.
   PERFORM set_config('ravenpos.sync_origin', v_prev_origin, true);
 
   IF v_new IS DISTINCT FROM v_item.quantity THEN
@@ -118,11 +128,27 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  -- Rows abandoned mid-send become claimable again.
+  IF p_limit IS NULL OR p_limit < 1 THEN
+    RAISE EXCEPTION 'p_limit must be a positive integer';
+  END IF;
+
+  -- Serialise claimers so the one-in-flight-row-per-inventory-item rule holds across sessions.
+  PERFORM pg_advisory_xact_lock(hashtext('claim_shopify_outbox'));
+
+  -- Bookkeeping (runs even when paused). Rows abandoned mid-send become claimable
+  -- again, but their earlier outcome is unknown.
   UPDATE public.shopify_outbox
-  SET status = 'pending'
+  SET status = 'pending',
+      had_unknown_outcome = true
   WHERE status = 'sending'
     AND claimed_at < now() - interval '2 minutes';
+
+  -- Past the 12 hour retry window a row is never re-sent (Shopify's idempotency
+  -- window is 24 hours). Never-attempted rows (first_attempt_at NULL) are unaffected.
+  UPDATE public.shopify_outbox
+  SET status = CASE WHEN had_unknown_outcome THEN 'needs_review' ELSE 'failed' END
+  WHERE status = 'pending'
+    AND first_attempt_at < now() - interval '12 hours';
 
   -- Paused (or no active config): hand out nothing.
   IF NOT EXISTS (
@@ -132,13 +158,25 @@ BEGIN
   END IF;
 
   RETURN QUERY
-  WITH picked AS (
-    SELECT id
-    FROM public.shopify_outbox
-    WHERE status = 'pending'
-      AND next_attempt_at <= now()
-    ORDER BY created_at
-    FOR UPDATE SKIP LOCKED
+  WITH eligible AS (
+    -- Oldest due pending row per inventory item, skipping items with a row in flight.
+    SELECT DISTINCT ON (o.shopify_inventory_item_id) o.id
+    FROM public.shopify_outbox o
+    WHERE o.status = 'pending'
+      AND o.next_attempt_at <= now()
+      AND NOT EXISTS (
+        SELECT 1 FROM public.shopify_outbox s
+        WHERE s.shopify_inventory_item_id = o.shopify_inventory_item_id
+          AND s.status = 'sending'
+      )
+    ORDER BY o.shopify_inventory_item_id, o.created_at, o.id
+  ),
+  picked AS (
+    SELECT o.id
+    FROM public.shopify_outbox o
+    JOIN eligible e ON e.id = o.id
+    ORDER BY o.created_at, o.id
+    FOR UPDATE OF o SKIP LOCKED
     LIMIT p_limit
   )
   UPDATE public.shopify_outbox o
@@ -179,6 +217,9 @@ BEGIN
     RAISE EXCEPTION 'Outbox row is voided: %', p_id;
   END IF;
 
+  -- A late completion from any other state (stale-requeued pending, failed,
+  -- needs_review) means the delta was in fact delivered. Mark sent BEFORE applying so
+  -- the completing row is neither in flight nor undelivered when apply runs.
   UPDATE public.shopify_outbox
   SET status = 'sent', sent_at = now()
   WHERE id = p_id;
@@ -220,6 +261,12 @@ BEGIN
     RAISE EXCEPTION 'Outbox row not found: %', p_id;
   END IF;
 
+  -- Only a row still in flight may be failed. A late failure report for a row that was
+  -- requeued, completed or voided meanwhile must not undo that outcome.
+  IF v_row.status <> 'sending' THEN
+    RETURN v_row.status;
+  END IF;
+
   v_unknown := v_row.had_unknown_outcome OR p_kind = 'unknown';
   v_expired := now() > COALESCE(v_row.first_attempt_at, now()) + interval '12 hours';
 
@@ -239,7 +286,7 @@ BEGIN
       had_unknown_outcome = v_unknown,
       next_attempt_at = CASE
         WHEN v_status = 'pending'
-          THEN now() + LEAST(interval '30 seconds' * power(2, v_row.attempts), interval '1 hour')
+          THEN now() + LEAST(interval '30 seconds' * power(2, LEAST(v_row.attempts, 7)), interval '1 hour')
         ELSE next_attempt_at
       END
   WHERE id = p_id;
@@ -283,7 +330,7 @@ AS $$
            i.shopify_inventory_item_id AS inv_id,
            COALESCE(i.quantity, 0) AS qty,
            l.available AS avail,
-           (l.inventory_item_id IS NULL) AS missing,
+           (l.inventory_item_id IS NULL OR l.available IS NULL) AS missing,
            public.shopify_undelivered_delta(i.id) AS undel
     FROM public.items i
     LEFT JOIN levels l ON l.inventory_item_id = i.shopify_inventory_item_id

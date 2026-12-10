@@ -74,11 +74,9 @@ SELECT is(has_function_privilege('service_role', 'public.shopify_sync_status()',
 -- ---------------------------------------------------------------------------
 -- apply: no undelivered changes, then sync_origin is restored.
 -- ---------------------------------------------------------------------------
-SELECT set_config('ravenpos.sync_origin', 'marker', TRUE);
 SELECT is((public.apply_shopify_inventory_level('inv-A', 7, '2026-12-01 10:00:00+00', 'webhook'))->>'outcome',
   'applied', 'apply with no outbox is applied');
-SELECT is(current_setting('ravenpos.sync_origin', true), 'marker', 'sync_origin restored to its previous value');
-SELECT set_config('ravenpos.sync_origin', '', TRUE);
+SELECT is(COALESCE(current_setting('ravenpos.sync_origin', true), ''), '', 'sync_origin is not left set after apply');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 7, 'quantity follows Shopify available');
 SELECT is((SELECT shopify_available FROM public.items WHERE id = :'item_a'), 7, 'shopify_available stored');
 SELECT is((SELECT shopify_level_updated_at FROM public.items WHERE id = :'item_a'), '2026-12-01 10:00:00+00'::timestamptz, 'level timestamp stored');
@@ -130,6 +128,10 @@ SELECT is((SELECT attempts FROM public.shopify_outbox WHERE item_id = :'item_a')
 
 SELECT is((public.apply_shopify_inventory_level('inv-A', 6, '2026-12-01 12:00:00+00', 'webhook'))->>'outcome',
   'deferred', 'webhook is deferred while a row is sending');
+SELECT is((public.apply_shopify_inventory_level('inv-A', 3, '2026-12-01 12:05:00+00', 'reconcile'))->>'outcome',
+  'deferred', 'reconcile is deferred while a row is sending');
+SELECT is((public.apply_shopify_inventory_level('inv-A', 3, '2026-12-01 12:05:00+00', 'enable'))->>'outcome',
+  'deferred', 'enable is deferred while a row is sending');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 6, 'deferred webhook left quantity unchanged');
 SELECT is((SELECT shopify_available FROM public.items WHERE id = :'item_a'), 7, 'deferred webhook left shopify_available unchanged');
 
@@ -149,7 +151,10 @@ SELECT is((public.apply_shopify_inventory_level('inv-A', 8, '2026-12-01 12:30:00
 SELECT is((SELECT COUNT(*)::int FROM public.sync_log WHERE item_id = :'item_a' AND direction = 'push_to_shopify'), 1, 'push_to_shopify log row');
 SELECT is((public.apply_shopify_inventory_level('inv-A', 9, '2026-12-01 12:40:00+00', 'reconcile'))->>'outcome', 'applied', 'reconcile apply');
 SELECT is((SELECT COUNT(*)::int FROM public.sync_log WHERE item_id = :'item_a' AND direction = 'reconcile'), 1, 'reconcile log row');
+SELECT set_config('ravenpos.sync_origin', 'marker', TRUE);
 SELECT is((public.apply_shopify_inventory_level('inv-A', 6, '2026-12-01 12:50:00+00', 'webhook'))->>'outcome', 'applied', 'back to 6');
+SELECT is(current_setting('ravenpos.sync_origin', true), 'marker', 'sync_origin restored to its previous non-empty value');
+SELECT set_config('ravenpos.sync_origin', '', TRUE);
 -- complete with NULL available marks sent without applying.
 INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, claimed_at)
 VALUES ('c4000000-0000-0000-0000-000000000091', :'item_a', 'inv-A', -1, 'sending', 1, now(), now());
@@ -174,6 +179,11 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 5, 'equal ti
 SELECT is((public.apply_shopify_inventory_level('inv-A', -3, '2026-12-01 13:00:00+00', 'webhook'))->>'outcome', 'applied', 'negative applied');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), -3, 'negatives are mirrored');
 SELECT is((public.apply_shopify_inventory_level('inv-A', 10, '2026-12-01 13:10:00+00', 'webhook'))->>'outcome', 'applied', 'reset to 10');
+SELECT is((public.apply_shopify_inventory_level('inv-A', 11, NULL, 'webhook'))->>'outcome', 'applied', 'NULL timestamp is never stale');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 11, 'NULL timestamp apply changed quantity');
+SELECT is((SELECT shopify_level_updated_at FROM public.items WHERE id = :'item_a'), '2026-12-01 13:10:00+00'::timestamptz,
+  'NULL timestamp leaves the stored level timestamp alone');
+SELECT is((public.apply_shopify_inventory_level('inv-A', 10, '2026-12-01 13:10:00+00', 'webhook'))->>'outcome', 'applied', 'back to 10');
 
 SELECT is((public.apply_shopify_inventory_level('inv-NOPE', 1, now(), 'webhook'))::text,
   jsonb_build_object('outcome', 'unknown_item')::text, 'unlinked id is unknown_item');
@@ -210,12 +220,60 @@ UPDATE public.shopify_outbox SET next_attempt_at = now() + interval '1 hour' WHE
 SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(10)), 0, 'future next_attempt_at is not claimed');
 DELETE FROM public.shopify_outbox;
 INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, created_at) VALUES
+  (:'item_c', 'inv-C', -1, now() - interval '4 seconds'),
   (:'item_a', 'inv-A', -1, now() - interval '3 seconds'),
   (:'item_a', 'inv-A', -1, now() - interval '2 seconds'),
   (:'item_a', 'inv-A', -1, now() - interval '1 second');
-SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(2)), 2, 'claim honours the limit');
+SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(10)), 2, 'one claim returns one row per inventory item');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE status = 'sending'), 2, 'two rows are sending');
+SELECT is((SELECT created_at = now() - interval '3 seconds' FROM public.shopify_outbox WHERE item_id = :'item_a' AND status = 'sending'), TRUE,
+  'the oldest row of the item was claimed');
+SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(10)), 0, 'no row is handed out for an item with a row in flight');
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta) VALUES
+  (:'item_c', 'inv-C', -1), (:'item_a', 'inv-A', -1);
+SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(1)), 1, 'claim honours the limit');
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE status = 'pending'), 1, 'one row left pending');
-SELECT is((SELECT created_at = now() - interval '1 second' FROM public.shopify_outbox WHERE status = 'pending'), TRUE, 'oldest rows were claimed first');
+SELECT throws_ok($$SELECT * FROM public.claim_shopify_outbox(NULL)$$, 'P0001', 'p_limit must be a positive integer', 'NULL limit rejected');
+SELECT throws_ok($$SELECT * FROM public.claim_shopify_outbox(0)$$, 'P0001', 'p_limit must be a positive integer', 'zero limit rejected');
+
+-- Claim bookkeeping runs even when paused: stale requeue flags unknown outcome; 12h expiry.
+DELETE FROM public.shopify_outbox;
+UPDATE public.shopify_config SET sync_paused = TRUE WHERE is_active;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, claimed_at, had_unknown_outcome) VALUES
+  ('c4000000-0000-0000-0000-0000000000a1', :'item_e', 'inv-E', -1, 'sending', 1, now(), now() - interval '3 minutes', FALSE);
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, had_unknown_outcome) VALUES
+  ('c4000000-0000-0000-0000-0000000000a2', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', TRUE),
+  ('c4000000-0000-0000-0000-0000000000a3', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', FALSE);
+SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(10)), 0, 'paused claim hands out nothing');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000a1'), 'pending', 'stale requeue ran while paused');
+SELECT is((SELECT had_unknown_outcome FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000a1'), TRUE, 'stale requeue sets had_unknown_outcome');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000a2'), 'needs_review', 'expired row with unknown outcome needs review');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000a3'), 'failed', 'expired row without unknown outcome fails');
+UPDATE public.shopify_config SET sync_paused = FALSE WHERE is_active;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, had_unknown_outcome, created_at) VALUES
+  ('c4000000-0000-0000-0000-0000000000a4', :'item_c', 'inv-C', -1, 'pending', 1, now() - interval '13 hours', TRUE, now() - interval '5 days'),
+  ('c4000000-0000-0000-0000-0000000000a5', :'item_d', 'inv-D', -1, 'pending', 0, NULL, FALSE, now() - interval '5 days');
+SELECT is((SELECT array_agg(id::text ORDER BY id) FROM public.claim_shopify_outbox(10)),
+  ARRAY['c4000000-0000-0000-0000-0000000000a1','c4000000-0000-0000-0000-0000000000a5'],
+  'claim returns the requeued row and the never-attempted old row, not the expired one');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000a4'), 'needs_review', 'expired row moved out of pending');
+
+-- Double-count scenario: one in-flight row per item; complete marks sent before apply.
+DELETE FROM public.shopify_outbox;
+SELECT is((public.apply_shopify_inventory_level('inv-D', 10, '2026-12-02 00:00:00+00', 'reconcile'))->>'outcome', 'applied', 'inv-D at 10');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, created_at) VALUES
+  ('c4000000-0000-0000-0000-0000000000b1', :'item_d', 'inv-D', -1, now() - interval '2 seconds'),
+  ('c4000000-0000-0000-0000-0000000000b2', :'item_d', 'inv-D', -2, now() - interval '1 second');
+SELECT is((public.apply_shopify_inventory_level('inv-D', 10, '2026-12-02 00:00:00+00', 'webhook'))->>'outcome', 'applied', 'apply with two pending rows');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity is 10 + -1 + -2');
+SELECT is((SELECT array_agg(id::text) FROM public.claim_shopify_outbox(10)), ARRAY['c4000000-0000-0000-0000-0000000000b1'],
+  'claim returns only the older row of the item');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000b1', 9, '2026-12-02 00:01:00+00'))->>'outcome', 'applied', 'complete first row');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity 7 (9 + -2)');
+SELECT is((SELECT array_agg(id::text) FROM public.claim_shopify_outbox(10)), ARRAY['c4000000-0000-0000-0000-0000000000b2'], 'next claim returns the second row');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000b2', 7, '2026-12-02 00:02:00+00'))->>'outcome', 'applied', 'complete second row');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity still 7');
 
 -- ---------------------------------------------------------------------------
 -- fail_shopify_outbox and undelivered delta statuses (item E).
@@ -262,6 +320,50 @@ INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, st
 SELECT is(public.shopify_undelivered_delta(:'item_e'::uuid), -255, 'pending, failed and needs_review count; sent, voided and sending do not');
 SELECT is(public.shopify_undelivered_delta('c2000000-0000-0000-0000-0000000000ff'::uuid), 0, 'no rows sums to 0');
 
+-- Backoff does not overflow.
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at) VALUES
+  ('c4000000-0000-0000-0000-0000000000c1', :'item_e', 'inv-E', -1, 'sending', 60, now());
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000c1', 'boom', 'retryable'), 'pending', 'attempts 60 does not overflow');
+SELECT is((SELECT next_attempt_at FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000c1'), now() + interval '1 hour', 'attempts 60 backs off one hour');
+DELETE FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000c1';
+
+-- fail only touches rows that are still sending.
+DELETE FROM public.shopify_outbox WHERE shopify_inventory_item_id = 'inv-E';
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, next_attempt_at, sent_at) VALUES
+  ('c4000000-0000-0000-0000-0000000000d1', :'item_e', 'inv-E', -1, 'sent', 2, now(), now()),
+  ('c4000000-0000-0000-0000-0000000000d2', :'item_e', 'inv-E', -2, 'voided', 2, now(), NULL),
+  ('c4000000-0000-0000-0000-0000000000d3', :'item_e', 'inv-E', -4, 'pending', 2, now() + interval '5 minutes', NULL);
+SELECT is(public.shopify_undelivered_delta(:'item_e'::uuid), -4, 'baseline undelivered');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000d1', 'late', 'unknown'), 'sent', 'fail on sent returns sent');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000d2', 'late', 'unknown'), 'voided', 'fail on voided returns voided');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000d3', 'late', 'unknown'), 'pending', 'fail on pending returns pending');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000d1'), 'sent', 'sent row stays sent');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000d2'), 'voided', 'voided row stays voided');
+SELECT is((SELECT attempts::text || '/' || had_unknown_outcome::text || '/' || COALESCE(last_error, '-') || '/' || (next_attempt_at = now() + interval '5 minutes')::text
+  FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000d3'), '2/false/-/true', 'pending row untouched');
+SELECT is(public.shopify_undelivered_delta(:'item_e'::uuid), -4, 'undelivered unchanged by late failures');
+
+-- complete accepts late completions.
+DELETE FROM public.shopify_outbox WHERE shopify_inventory_item_id = 'inv-E';
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status) VALUES
+  ('c4000000-0000-0000-0000-0000000000e1', :'item_e', 'inv-E', -1, 'sending'),
+  ('c4000000-0000-0000-0000-0000000000e2', :'item_e', 'inv-E', -1, 'pending'),
+  ('c4000000-0000-0000-0000-0000000000e3', :'item_e', 'inv-E', -1, 'failed'),
+  ('c4000000-0000-0000-0000-0000000000e4', :'item_e', 'inv-E', -1, 'needs_review'),
+  ('c4000000-0000-0000-0000-0000000000e5', :'item_e', 'inv-E', -1, 'sent'),
+  ('c4000000-0000-0000-0000-0000000000e6', :'item_e', 'inv-E', -1, 'voided');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e1', NULL, NULL))->>'outcome', 'sent', 'complete sending');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e2', NULL, NULL))->>'outcome', 'sent', 'complete stale-requeued pending');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e3', NULL, NULL))->>'outcome', 'sent', 'complete failed');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e4', NULL, NULL))->>'outcome', 'sent', 'complete needs_review');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE id::text LIKE 'c4000000-0000-0000-0000-0000000000e%' AND status = 'sent'), 5,
+  'all four plus the already-sent row are sent');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e5', NULL, NULL))->>'outcome', 'already_sent', 'complete sent is already_sent');
+SELECT throws_ok($$SELECT public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000e6', NULL, NULL)$$, 'P0001',
+  'Outbox row is voided: c4000000-0000-0000-0000-0000000000e6', 'complete voided is refused');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000e6'), 'voided', 'voided stays voided');
+SELECT is(public.shopify_undelivered_delta(:'item_e'::uuid), 0, 'completed rows no longer undelivered');
+
 -- ---------------------------------------------------------------------------
 -- reconcile candidates.
 -- ---------------------------------------------------------------------------
@@ -286,6 +388,9 @@ SELECT is((SELECT shopify_inventory_item_id FROM rc WHERE item_id = :'item_c'), 
 SELECT is((SELECT missing_in_shopify FROM rc WHERE item_id = :'item_d'), TRUE, 'item absent from the levels is missing_in_shopify');
 SELECT is((SELECT busy FROM rc WHERE item_id = :'item_d'), FALSE, 'missing quiet item is not busy');
 SELECT is((SELECT shopify_available FROM rc WHERE item_id = :'item_d'), NULL, 'missing item has no shopify_available');
+
+SELECT is((SELECT missing_in_shopify FROM public.shopify_reconcile_candidates(
+    '[{"inventory_item_id":"inv-C","available":null}]'::jsonb) WHERE item_id = :'item_c'), TRUE, 'null available is reported as missing');
 
 -- Undelivered counted in expected.
 INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, status, created_at) VALUES
