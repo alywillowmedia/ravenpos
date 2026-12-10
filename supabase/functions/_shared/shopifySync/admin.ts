@@ -48,11 +48,13 @@ export const ADMIN_ACTIONS = [
     'reversal_preview',
     'reversal_confirm',
     'restore',
+    'acknowledge_alerts',
 ] as const;
 export type AdminAction = (typeof ADMIN_ACTIONS)[number];
 
 export const ENABLE_BUDGET_MS = 100_000;
 const MAX_IDS = 600;
+const MAX_ACK_IDS = 200;
 const MAX_SPAN_MS = 31 * 24 * 60 * 60 * 1000;
 const MAX_REVERSAL_ROWS = 500;
 const CHUNK = 100;
@@ -123,9 +125,9 @@ function uuid(params: Record<string, unknown>, key: string): string {
     return v.toLowerCase();
 }
 
-function uuidList(params: Record<string, unknown>, key: string): string[] {
+function uuidList(params: Record<string, unknown>, key: string, maxIds = MAX_IDS): string[] {
     const v = params[key];
-    if (!Array.isArray(v) || v.length < 1 || v.length > MAX_IDS) fail(`${key} must list 1 to ${MAX_IDS} ids`);
+    if (!Array.isArray(v) || v.length < 1 || v.length > maxIds) fail(`${key} must list 1 to ${maxIds} ids`);
     const out = v.map((x) => {
         if (typeof x !== 'string' || !UUID.test(x)) fail(`${key} must contain only UUIDs`);
         return x.toLowerCase();
@@ -178,7 +180,8 @@ export type Parsed =
     | { action: 'void_outbox'; id: string; reason: string }
     | { action: 'reversal_preview'; from: string; to: string; itemId: string | null }
     | { action: 'reversal_confirm'; ids: string[] }
-    | { action: 'restore'; batchId: string; voidPending: boolean };
+    | { action: 'restore'; batchId: string; voidPending: boolean }
+    | { action: 'acknowledge_alerts'; ids: string[] };
 
 /** Validates the action and its params; throws AdminActionError(400) without touching the database or Shopify. */
 export function validateAdminRequest(action: unknown, params: Record<string, unknown>): Parsed {
@@ -231,6 +234,8 @@ export function validateAdminRequest(action: unknown, params: Record<string, unk
             if (typeof params.voidPending !== 'boolean') fail('voidPending must be true or false');
             return { action: 'restore', batchId: uuid(params, 'batchId'), voidPending: params.voidPending };
         }
+        case 'acknowledge_alerts':
+            return { action: 'acknowledge_alerts', ids: uuidList(params, 'ids', MAX_ACK_IDS) };
     }
 }
 
@@ -366,6 +371,8 @@ async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
             await emailAlert(deps.alerts, 'sync_paused', { reason: 'Snapshot restored', batchId: req.batchId });
             return result;
         }
+        case 'acknowledge_alerts':
+            return acknowledgeAlerts(deps, req.ids);
     }
 }
 
@@ -641,4 +648,21 @@ async function reversalConfirm(deps: AdminDeps, ids: string[]) {
         }
     }
     return { queued, failed };
+}
+
+/** Marks open alerts as seen. Changes nothing else: it does not resume the sync or clear a pause. */
+async function acknowledgeAlerts(deps: AdminDeps, ids: string[]) {
+    const open: string[] = [];
+    for (const block of chunks(ids)) {
+        const rows = await deps.db.select<{ id: string; acknowledged_at: string | null }>(
+            'shopify_sync_alerts',
+            { in: { id: block } },
+            'id, acknowledged_at',
+        );
+        for (const r of rows) if (r.acknowledged_at === null) open.push(r.id);
+    }
+    const stamp = new Date(deps.now()).toISOString();
+    // Each update also requires acknowledged_at to be still empty, so a row acknowledged in between keeps its first time.
+    for (const id of open) await deps.db.update('shopify_sync_alerts', { id, acknowledged_at: null }, { acknowledged_at: stamp });
+    return { acknowledged: open.length };
 }

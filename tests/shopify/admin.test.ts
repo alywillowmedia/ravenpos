@@ -297,6 +297,12 @@ describe('input validation rejects before any database or Shopify call', () => {
         ['restore voidPending string', 'restore', withOverride(['batchId'], { voidPending: 'true' })],
         ['restore voidPending missing', 'restore', pick('batchId')],
         ['restore batchId bad', 'restore', withOverride(['voidPending'], { batchId: 'x' })],
+        ['acknowledge_alerts empty', 'acknowledge_alerts', { ids: [] }],
+        ['acknowledge_alerts 201 ids', 'acknowledge_alerts', { ids: Array.from({ length: 201 }, (_, i) => id(i + 1)) }],
+        ['acknowledge_alerts not an array', 'acknowledge_alerts', { ids: id(1) }],
+        ['acknowledge_alerts non-uuid', 'acknowledge_alerts', { ids: [id(1), 'x'] }],
+        ['acknowledge_alerts duplicates', 'acknowledge_alerts', { ids: [id(1), id(1)] }],
+        ['acknowledge_alerts ids missing', 'acknowledge_alerts', {}],
     ];
 
     it.each(cases)('%s', async (_name, action, params) => {
@@ -319,7 +325,7 @@ describe('input validation rejects before any database or Shopify call', () => {
 
     it('lists the actions the screen needs', () => {
         expect([...ADMIN_ACTIONS].sort()).toEqual(
-            ['enable_items', 'link', 'link_preview', 'locations', 'pause', 'resolve_outbox', 'restore', 'resume_confirm', 'resume_preview',
+            ['acknowledge_alerts', 'enable_items', 'link', 'link_preview', 'locations', 'pause', 'resolve_outbox', 'restore', 'resume_confirm', 'resume_preview',
                 'retry_outbox', 'reversal_confirm', 'reversal_preview', 'save_config', 'snapshot', 'status', 'void_outbox'].sort(),
         );
     });
@@ -830,6 +836,45 @@ describe('link when the preview changes in between', () => {
         const err = await adminError(run(t, 'link', { batchId: BATCH, previewHash }));
         expect(err.message).toBe('Preview is out of date');
         expect(t.calls('link_shopify_items')).toEqual([]);
+    });
+});
+
+describe('acknowledge_alerts', () => {
+    const alert = (n: number, acknowledged: string | null) => ({ id: id(n), kind: 'sync_paused', acknowledged_at: acknowledged });
+
+    it('stamps acknowledged_at on open alerts only and returns how many', async () => {
+        const t = setup({ tables: { shopify_sync_alerts: [alert(1, null), alert(2, '2026-12-01T00:00:00.000Z'), alert(3, null)] } });
+        t.clock.set(Date.parse('2026-12-10T12:00:00Z'));
+        const res = await run(t, 'acknowledge_alerts', { ids: [id(1), id(2), id(3)] });
+        expect(res).toEqual({ acknowledged: 2 });
+        expect(t.updates).toEqual([
+            { table: 'shopify_sync_alerts', match: { id: id(1), acknowledged_at: null }, values: { acknowledged_at: '2026-12-10T12:00:00.000Z' } },
+            { table: 'shopify_sync_alerts', match: { id: id(3), acknowledged_at: null }, values: { acknowledged_at: '2026-12-10T12:00:00.000Z' } },
+        ]);
+    });
+
+    it('does not re-stamp alerts that are already acknowledged, and ignores unknown ids', async () => {
+        const t = setup({ tables: { shopify_sync_alerts: [alert(1, '2026-12-01T00:00:00.000Z')] } });
+        expect(await run(t, 'acknowledge_alerts', { ids: [id(1), id(9)] })).toEqual({ acknowledged: 0 });
+        expect(t.updates).toEqual([]);
+    });
+
+    it('accepts 200 ids (read in chunks of at most 100) and changes nothing else', async () => {
+        const rows = Array.from({ length: 200 }, (_, i) => alert(i + 1, null));
+        const t = setup({ tables: { shopify_sync_alerts: rows } });
+        const res = await run(t, 'acknowledge_alerts', { ids: rows.map((r) => r.id as string) });
+        expect(res).toEqual({ acknowledged: 200 });
+        expect(t.selects.every((s) => (s.q.in?.id.length ?? 0) <= 100)).toBe(true);
+        expect(t.rpcCalls).toEqual([]);
+        expect(t.inserts).toEqual([]);
+        expect(t.updates.every((u) => u.table === 'shopify_sync_alerts')).toBe(true);
+        expect(t.emails).toEqual([]);
+    });
+
+    it('does not need a configuration and does not touch Shopify', async () => {
+        const t = setup({ config: null, tables: { shopify_sync_alerts: [alert(1, null)] } });
+        expect(await run(t, 'acknowledge_alerts', { ids: [id(1)] })).toEqual({ acknowledged: 1 });
+        expect(t.createShopify).not.toHaveBeenCalled();
     });
 });
 

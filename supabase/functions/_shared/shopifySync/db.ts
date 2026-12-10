@@ -28,7 +28,7 @@ export function createSyncDb(client: ReturnType<typeof createServiceClient>): Sy
         },
         async update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void> {
             let q = client.from(table).update(values)
-            for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
+            for (const [k, v] of Object.entries(match)) q = v === null ? q.is(k, null) : q.eq(k, v as string)
             const { error } = await q
             if (error) throw syncDbErrorFrom(`update ${table} failed`, error)
         },

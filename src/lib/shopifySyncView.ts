@@ -1,0 +1,396 @@
+// Pure view logic for the Shopify sync page: the status shape, which rollout stage is available, plain-words labels,
+// safe Shopify links, the spreadsheet download, and which queue buttons are allowed. No React, no network.
+
+import { RESTORE_WAIT_MINUTES, type LinkPreviewData } from './shopifySyncAdmin';
+
+// ---------------------------------------------------------------------------
+// Status (the shopify_sync_status() answer)
+// ---------------------------------------------------------------------------
+
+export type QueueCounts = { pending: number; sending: number; sent: number; failed: number; needs_review: number; voided: number };
+
+export type SyncStatus = {
+    config: {
+        store_name: string;
+        location_name: string;
+        sync_paused: boolean;
+        paused_reason: string | null;
+        paused_at: string | null;
+    } | null;
+    linked: number;
+    enabled: number;
+    outbox: QueueCounts;
+    last_push_at: string | null;
+    last_webhook_at: string | null;
+    last_reconcile_at: string | null;
+    stranded: number;
+    open_alerts: number;
+};
+
+const num = (v: unknown): number => {
+    const n = typeof v === 'string' ? Number(v) : v;
+    return typeof n === 'number' && Number.isFinite(n) ? n : 0;
+};
+const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
+
+/** Reads the status function's JSON; null when it is not an object (for example a caller who is not an admin). */
+export function parseStatus(raw: unknown): SyncStatus | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const r = raw as Record<string, unknown>;
+    const c = r.config && typeof r.config === 'object' ? (r.config as Record<string, unknown>) : null;
+    const o = (r.outbox && typeof r.outbox === 'object' ? r.outbox : {}) as Record<string, unknown>;
+    return {
+        config: c
+            ? {
+                  store_name: str(c.store_name) ?? '',
+                  location_name: str(c.location_name) ?? '',
+                  // A missing flag is treated as paused: the safe reading.
+                  sync_paused: c.sync_paused !== false,
+                  paused_reason: str(c.paused_reason),
+                  paused_at: str(c.paused_at),
+              }
+            : null,
+        linked: num(r.linked),
+        enabled: num(r.enabled),
+        outbox: {
+            pending: num(o.pending),
+            sending: num(o.sending),
+            sent: num(o.sent),
+            failed: num(o.failed),
+            needs_review: num(o.needs_review),
+            voided: num(o.voided),
+        },
+        last_push_at: str(r.last_push_at),
+        last_webhook_at: str(r.last_webhook_at),
+        last_reconcile_at: str(r.last_reconcile_at),
+        stranded: num(r.stranded),
+        open_alerts: num(r.open_alerts),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Rollout stages
+// ---------------------------------------------------------------------------
+
+export type StageId = 'connect' | 'preview' | 'snapshot' | 'link' | 'pilot' | 'resume' | 'rest';
+export type StageState = 'done' | 'current' | 'locked';
+export type Stage = { id: StageId; title: string; state: StageState; reason: string; syncNote: string };
+
+/** What only this browser tab knows. Everything else comes from the server. */
+export type LocalRolloutState = {
+    /** A link preview has been loaded in this tab (the link step needs its fingerprint). */
+    previewLoaded: boolean;
+    /** Recovery points that exist on the server (from the snapshot table). */
+    snapshotCount: number;
+};
+
+export const STAGE_TITLES: Record<StageId, string> = {
+    connect: 'Connect your store',
+    preview: 'Preview the link',
+    snapshot: 'Save a recovery point',
+    link: 'Link items',
+    pilot: 'Enable a pilot',
+    resume: 'Resume sync',
+    rest: 'Enable the rest',
+};
+
+export function rolloutStages(status: SyncStatus | null, local: LocalRolloutState): Stage[] {
+    const hasConfig = status?.config != null;
+    const paused = status?.config?.sync_paused !== false;
+    const linked = status?.linked ?? 0;
+    const enabled = status?.enabled ?? 0;
+    const syncNote = !hasConfig
+        ? 'Sync is not set up yet.'
+        : paused
+          ? 'Sync is paused: nothing is sent to or received from Shopify.'
+          : 'Sync is running.';
+
+    const make = (id: StageId, state: StageState, reason: string): Stage => ({ id, title: STAGE_TITLES[id], state, reason, syncNote });
+    const noStore = 'Connect your store first.';
+
+    const stages: Stage[] = [];
+    stages.push(hasConfig ? make('connect', 'done', 'Store and location saved.') : make('connect', 'current', 'Enter your store name and choose a location.'));
+
+    stages.push(
+        !hasConfig
+            ? make('preview', 'locked', noStore)
+            : linked > 0
+              ? make('preview', 'done', 'Items are linked.')
+              : make('preview', 'current', 'Compare RavenPOS items with Shopify products. Nothing changes.'),
+    );
+
+    stages.push(
+        !hasConfig
+            ? make('snapshot', 'locked', noStore)
+            : local.snapshotCount > 0
+              ? make('snapshot', 'done', 'A recovery point is saved.')
+              : make('snapshot', 'current', 'Save today’s counts so you can go back.'),
+    );
+
+    stages.push(
+        !hasConfig
+            ? make('link', 'locked', noStore)
+            : linked > 0
+              ? make('link', 'done', `${linked} items are linked.`)
+              : local.snapshotCount === 0
+                ? make('link', 'locked', 'Save a recovery point first.')
+                : !local.previewLoaded
+                  ? make('link', 'locked', 'Run the preview first.')
+                  : make('link', 'current', 'Link the matched items.'),
+    );
+
+    stages.push(
+        linked === 0
+            ? make('pilot', 'locked', 'Link items first.')
+            : enabled > 0
+              ? make('pilot', 'done', `${enabled} items have sync on.`)
+              : make('pilot', 'current', `Turn sync on for up to 5 items to try it.`),
+    );
+
+    stages.push(
+        enabled === 0
+            ? make('resume', 'locked', 'Enable the pilot items first.')
+            : paused
+              ? make('resume', 'current', 'Sync does nothing while paused. Resume sync to start sending and receiving changes.')
+              : make('resume', 'done', 'Sync is running.'),
+    );
+
+    stages.push(
+        enabled === 0
+            ? make('rest', 'locked', 'Enable the pilot items first.')
+            : paused
+              ? make('rest', 'locked', 'Resume sync and watch the pilot items first.')
+              : linked > 0 && enabled >= linked
+                ? make('rest', 'done', 'Every linked item has sync on.')
+                : make('rest', 'current', `Turn sync on for the other ${linked - enabled} linked items.`),
+    );
+
+    return stages;
+}
+
+/** The first stage still to do (the one the owner should look at next); null when everything is done. */
+export function nextStage(stages: Stage[]): Stage | null {
+    return stages.find((s) => s.state === 'current') ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Plain-words labels
+// ---------------------------------------------------------------------------
+
+const SKIP_WORDS: Record<string, string> = {
+    wrong_vendor: 'Not one of the synced vendor’s items',
+    not_linked: 'Not linked to a Shopify product',
+    untracked: 'Shopify is not tracking inventory for this product',
+    already_enabled: 'Sync was already on',
+    missing_in_shopify: 'Not found in Shopify at the chosen location',
+    not_attempted: 'Not tried yet: the call ran out of time',
+    deferred: 'Waiting for an earlier change to finish',
+    stale: 'Shopify’s count was older than RavenPOS’s record',
+};
+
+/** A skip reason as a sentence. Reasons from the database (already written for people) come back unchanged. */
+export function skipReasonText(reason: string): string {
+    return SKIP_WORDS[reason] ?? reason;
+}
+
+const STOP_WORDS: Record<string, string> = {
+    paused: 'Sync is paused, so nothing was applied.',
+    no_config: 'Shopify is not set up yet.',
+    scope: 'Shopify has not given RavenPOS the access it needs. Ask your developer to check the app permissions.',
+    all_missing: 'Every linked item looked missing in Shopify, which usually means the wrong store or location. Nothing was changed.',
+};
+export function stopReasonText(reason: string | null): string | null {
+    return reason ? (STOP_WORDS[reason] ?? reason) : null;
+}
+
+const ALERT_WORDS: Record<string, string> = {
+    sync_paused: 'Sync was paused',
+    outbox_failed: 'A change could not be delivered to Shopify',
+    outbox_needs_review: 'A change needs your review',
+    webhook_recreated: 'The Shopify notification connection was set up again',
+    scope_check_failed: 'Shopify access needs attention',
+    variant_missing: 'Linked products were not found in Shopify',
+    reconcile_failed: 'Checking counts against Shopify failed',
+};
+export function alertKindText(kind: string): string {
+    return ALERT_WORDS[kind] ?? kind.replace(/_/g, ' ');
+}
+
+/** The short plain-words facts of an alert's detail (reason, counts). */
+export function alertDetailLines(detail: unknown): string[] {
+    if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return [];
+    const d = detail as Record<string, unknown>;
+    const lines: string[] = [];
+    if (typeof d.reason === 'string' && d.reason !== '') lines.push(d.reason);
+    if (typeof d.error === 'string' && d.error !== '') lines.push(d.error);
+    if (typeof d.firstError === 'string' && d.firstError !== '') lines.push(d.firstError);
+    if (typeof d.total === 'number') lines.push(`${d.total} products`);
+    if (typeof d.mismatched === 'number') lines.push(`${d.mismatched} items did not match`);
+    if (typeof d.hint === 'string' && d.hint !== '') lines.push(d.hint);
+    return lines;
+}
+
+const NOTE_WORDS: [RegExp, string][] = [
+    [/^pre-enable$/, 'Saved automatically before enabling items'],
+    [/^pre-restore of /, 'Saved automatically before a restore'],
+];
+export function snapshotNoteText(note: string | null): string {
+    if (!note) return 'Saved from the setup steps';
+    for (const [re, text] of NOTE_WORDS) if (re.test(note)) return text;
+    return note;
+}
+
+const LOG_DIRECTION_WORDS: Record<string, string> = {
+    import: 'Imported from Shopify',
+    force_sync_from_shopify: 'Copied from Shopify',
+    push_to_shopify: 'Sent to Shopify',
+    webhook: 'Received from Shopify',
+    reconcile: 'Checked against Shopify',
+    restore: 'Restored from a recovery point',
+    enable: 'Sync turned on',
+    worker: 'Sent to Shopify',
+};
+export function logDirectionText(direction: string): string {
+    return LOG_DIRECTION_WORDS[direction] ?? direction.replace(/_/g, ' ');
+}
+
+// ---------------------------------------------------------------------------
+// Queue buttons
+// ---------------------------------------------------------------------------
+
+export type QueueRowState = { status: string; had_unknown_outcome?: boolean | null };
+export type QueueButtons = {
+    retry: { enabled: boolean; reason: string };
+    resolve: { enabled: boolean; reason: string };
+    discard: { enabled: boolean; reason: string };
+};
+
+/** Which buttons a queue row may use: exactly the statuses the server accepts for each action. */
+export function queueButtons(row: QueueRowState): QueueButtons {
+    const failed = row.status === 'failed';
+    const review = row.status === 'needs_review';
+    return {
+        retry: failed
+            ? row.had_unknown_outcome
+                ? { enabled: false, reason: 'Shopify may already have received this change. Check its inventory history in Shopify first.' }
+                : { enabled: true, reason: '' }
+            : { enabled: false, reason: 'Only a failed change can be tried again.' },
+        resolve: review ? { enabled: true, reason: '' } : { enabled: false, reason: 'Only a change that needs review can be marked.' },
+        discard:
+            failed || review || row.status === 'pending'
+                ? { enabled: true, reason: '' }
+                : { enabled: false, reason: 'Only a change that has not been delivered can be discarded.' },
+    };
+}
+
+export function formatChange(amount: number): string {
+    return amount > 0 ? `+${amount}` : String(amount);
+}
+
+/** The reference shown for a change that needs review. */
+export function outboxReference(id: string): string {
+    return `gid://ravenpos/ShopifyOutbox/${id}`;
+}
+
+// ---------------------------------------------------------------------------
+// Undo gating
+// ---------------------------------------------------------------------------
+
+export type UndoGate = { allowed: boolean; reason: string; waitUntil: string | null };
+
+/** A restore needs the sync paused for at least RESTORE_WAIT_MINUTES, so a change mid-send can settle. */
+export function restoreGate(status: SyncStatus | null, nowMs: number): UndoGate {
+    if (!status?.config) return { allowed: false, reason: 'Shopify is not set up yet.', waitUntil: null };
+    if (!status.config.sync_paused) {
+        return { allowed: false, reason: 'Pause sync first. Restoring is only available while sync is paused.', waitUntil: null };
+    }
+    const pausedAt = status.config.paused_at ? Date.parse(status.config.paused_at) : NaN;
+    if (!Number.isNaN(pausedAt)) {
+        const readyAt = pausedAt + RESTORE_WAIT_MINUTES * 60_000;
+        if (nowMs < readyAt) {
+            return {
+                allowed: false,
+                reason: `Wait ${RESTORE_WAIT_MINUTES} minutes after pausing so changes in progress can finish.`,
+                waitUntil: new Date(readyAt).toISOString(),
+            };
+        }
+    }
+    return { allowed: true, reason: '', waitUntil: null };
+}
+
+// ---------------------------------------------------------------------------
+// Links to Shopify admin
+// ---------------------------------------------------------------------------
+
+const STORE_HANDLE = /^[a-z0-9][a-z0-9-]{0,59}$/;
+const PRODUCT_ID = /^(?:gid:\/\/shopify\/Product\/)?(\d{1,20})$/;
+
+/** The Shopify admin page of a product, or null when the store name or product id is not plain and valid. */
+export function shopifyProductUrl(storeName: string | null | undefined, productId: string | null | undefined): string | null {
+    if (typeof storeName !== 'string' || !STORE_HANDLE.test(storeName)) return null;
+    const match = typeof productId === 'string' ? PRODUCT_ID.exec(productId) : null;
+    if (!match) return null;
+    return `https://${storeName}.myshopify.com/admin/products/${match[1]}`;
+}
+
+// ---------------------------------------------------------------------------
+// Spreadsheet download of the link preview
+// ---------------------------------------------------------------------------
+
+/** A cell safe to open in a spreadsheet: formula starters are defused with a leading apostrophe, quotes are escaped. */
+export function csvCell(value: string | number | null | undefined): string {
+    let text = value === null || value === undefined ? '' : String(value);
+    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+export const LINK_PREVIEW_CSV_HEADER = ['group', 'sku', 'barcode', 'name', 'ravenpos_count', 'shopify_count'] as const;
+
+export function linkPreviewCsv(p: LinkPreviewData): string {
+    const lines: string[] = [LINK_PREVIEW_CSV_HEADER.join(',')];
+    const add = (group: string, item: { sku: string; name: string; quantity: number } | null, v: { sku: string | null; barcode: string | null; title: string; available: number | null } | null) => {
+        lines.push(
+            [
+                csvCell(group),
+                csvCell(item ? item.sku : (v?.sku ?? '')),
+                csvCell(v?.barcode ?? ''),
+                csvCell(item ? item.name : (v?.title ?? '')),
+                csvCell(item ? item.quantity : ''),
+                csvCell(v && v.available !== null ? v.available : ''),
+            ].join(','),
+        );
+    };
+    for (const m of p.matched) add('Matched', m.item, m.variant);
+    for (const i of p.ravenOnly) add('Only in RavenPOS', i, null);
+    for (const v of p.shopifyOnly) add('Only in Shopify', null, v);
+    for (const d of p.duplicateBarcodes) for (const v of d.variants) add('Duplicate barcode', d.item, v);
+    for (const u of p.untracked) add('Not tracked in Shopify', u.item, u.variant);
+    return lines.join('\n');
+}
+
+export function linkPreviewCounts(p: LinkPreviewData) {
+    return {
+        matched: p.matched.length,
+        ravenOnly: p.ravenOnly.length,
+        shopifyOnly: p.shopifyOnly.length,
+        duplicateBarcodes: p.duplicateBarcodes.length,
+        untracked: p.untracked.length,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Time
+// ---------------------------------------------------------------------------
+
+/** A date and time for people ("Dec 10, 2026, 2:05 PM"); a dash when there is none or it is not a date. */
+export function formatWhen(iso: string | null | undefined): string {
+    if (!iso) return '\u2014';
+    const ms = Date.parse(iso);
+    if (Number.isNaN(ms)) return '\u2014';
+    return new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ms));
+}
+
+/** The newest recovery point saved from the setup steps (not one made automatically before an enable or a restore). */
+export function latestSetupSnapshot<T extends { note: string | null }>(batches: T[]): T | null {
+    return batches.find((b) => !b.note) ?? null;
+}

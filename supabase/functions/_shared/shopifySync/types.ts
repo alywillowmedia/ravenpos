@@ -117,7 +117,7 @@ export type SelectQuery = {
 export type SyncDb = {
     rpc<T>(fn: string, args?: Record<string, unknown>): Promise<T>;
     insert(table: string, row: Record<string, unknown>): Promise<void>;
-    /** Updates rows matching every `match` column (equality). */
+    /** Updates rows matching every `match` column (equality; a null value matches IS NULL). */
     update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void>;
     /** Returns the first row matching every `match` column, or null. */
     selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null>;
