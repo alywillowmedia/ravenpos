@@ -70,8 +70,9 @@ BEGIN
 
   -- One statement (one snapshot) for both facts, after the item row lock. A row in
   -- flight is not in the undelivered sum, so applying now could drop its delta: defer,
-  -- except for 'worker', whose completing row was marked sent first and (claim hands out
-  -- one in-flight row per inventory item) is the item's only in-flight row.
+  -- except for 'worker'. Invariant: apply as 'worker' happens only for a row that was
+  -- 'sending' when completed (and was marked sent first), and claim guarantees that row
+  -- is the item's only in-flight row.
   SELECT COALESCE(bool_or(status = 'sending'), false),
          COALESCE(SUM(delta) FILTER (WHERE status IN ('pending', 'failed', 'needs_review')), 0)::integer
   INTO v_has_sending, v_undelivered
@@ -119,6 +120,41 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Outbox housekeeping: requeue abandoned in-flight rows, expire old retries.
+-- Called by claim and by the reconcile job, so a dead worker cannot leave a
+-- 'sending' row deferring webhooks and reconcile forever.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_outbox_housekeeping()
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_requeued integer;
+  v_expired integer;
+BEGIN
+  -- Rows abandoned mid-send become claimable again, but their earlier outcome is unknown.
+  UPDATE public.shopify_outbox
+  SET status = 'pending',
+      had_unknown_outcome = true
+  WHERE status = 'sending'
+    AND claimed_at < now() - interval '2 minutes';
+  GET DIAGNOSTICS v_requeued = ROW_COUNT;
+
+  -- Past the 12 hour retry window a row is never re-sent (Shopify's idempotency
+  -- window is 24 hours). Never-attempted rows (first_attempt_at NULL) are unaffected.
+  UPDATE public.shopify_outbox
+  SET status = CASE WHEN had_unknown_outcome THEN 'needs_review' ELSE 'failed' END
+  WHERE status = 'pending'
+    AND first_attempt_at < now() - interval '12 hours';
+  GET DIAGNOSTICS v_expired = ROW_COUNT;
+
+  RETURN jsonb_build_object('requeued', v_requeued, 'expired', v_expired);
+END;
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Claim outbox rows for the worker.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.claim_shopify_outbox(p_limit integer)
@@ -135,20 +171,8 @@ BEGIN
   -- Serialise claimers so the one-in-flight-row-per-inventory-item rule holds across sessions.
   PERFORM pg_advisory_xact_lock(hashtext('claim_shopify_outbox'));
 
-  -- Bookkeeping (runs even when paused). Rows abandoned mid-send become claimable
-  -- again, but their earlier outcome is unknown.
-  UPDATE public.shopify_outbox
-  SET status = 'pending',
-      had_unknown_outcome = true
-  WHERE status = 'sending'
-    AND claimed_at < now() - interval '2 minutes';
-
-  -- Past the 12 hour retry window a row is never re-sent (Shopify's idempotency
-  -- window is 24 hours). Never-attempted rows (first_attempt_at NULL) are unaffected.
-  UPDATE public.shopify_outbox
-  SET status = CASE WHEN had_unknown_outcome THEN 'needs_review' ELSE 'failed' END
-  WHERE status = 'pending'
-    AND first_attempt_at < now() - interval '12 hours';
+  -- Bookkeeping runs even when paused.
+  PERFORM public.shopify_outbox_housekeeping();
 
   -- Paused (or no active config): hand out nothing.
   IF NOT EXISTS (
@@ -175,6 +199,9 @@ BEGIN
     SELECT o.id
     FROM public.shopify_outbox o
     JOIN eligible e ON e.id = o.id
+    -- Re-qualify at lock time: a concurrent late complete may have moved the row on.
+    WHERE o.status = 'pending'
+      AND o.next_attempt_at <= now()
     ORDER BY o.created_at, o.id
     FOR UPDATE OF o SKIP LOCKED
     LIMIT p_limit
@@ -186,6 +213,7 @@ BEGIN
       first_attempt_at = COALESCE(o.first_attempt_at, now())
   FROM picked
   WHERE o.id = picked.id
+    AND o.status = 'pending'
   RETURNING o.*;
 END;
 $$;
@@ -217,14 +245,17 @@ BEGIN
     RAISE EXCEPTION 'Outbox row is voided: %', p_id;
   END IF;
 
-  -- A late completion from any other state (stale-requeued pending, failed,
-  -- needs_review) means the delta was in fact delivered. Mark sent BEFORE applying so
-  -- the completing row is neither in flight nor undelivered when apply runs.
+  -- Mark sent BEFORE applying so the completing row is neither in flight nor
+  -- undelivered when apply runs.
   UPDATE public.shopify_outbox
-  SET status = 'sent', sent_at = now()
+  SET status = 'sent', sent_at = now(), last_error = NULL
   WHERE id = p_id;
 
-  IF p_available IS NULL THEN
+  -- A late completion (row was pending, failed or needs_review) means the delta was in
+  -- fact delivered, but another row of the item may be in flight now, so do not apply:
+  -- local quantity already holds every local delta and the next webhook/reconcile
+  -- apply reconciles against Shopify.
+  IF v_row.status <> 'sending' OR p_available IS NULL THEN
     RETURN jsonb_build_object('outcome', 'sent');
   END IF;
 
@@ -415,6 +446,7 @@ $$;
 -- ---------------------------------------------------------------------------
 REVOKE ALL ON FUNCTION public.shopify_undelivered_delta(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.apply_shopify_inventory_level(text, integer, timestamptz, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.shopify_outbox_housekeeping() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.claim_shopify_outbox(integer) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.complete_shopify_outbox(uuid, integer, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.fail_shopify_outbox(uuid, text, text) FROM PUBLIC, anon, authenticated;
@@ -423,6 +455,7 @@ REVOKE ALL ON FUNCTION public.shopify_sync_status() FROM PUBLIC, anon, authentic
 
 GRANT EXECUTE ON FUNCTION public.shopify_undelivered_delta(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.apply_shopify_inventory_level(text, integer, timestamptz, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.shopify_outbox_housekeeping() TO service_role;
 GRANT EXECUTE ON FUNCTION public.claim_shopify_outbox(integer) TO service_role;
 GRANT EXECUTE ON FUNCTION public.complete_shopify_outbox(uuid, integer, timestamptz) TO service_role;
 GRANT EXECUTE ON FUNCTION public.fail_shopify_outbox(uuid, text, text) TO service_role;

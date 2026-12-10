@@ -43,6 +43,7 @@ ALTER TABLE public.users ENABLE TRIGGER USER;
 -- ---------------------------------------------------------------------------
 SELECT has_function('public', 'shopify_undelivered_delta', ARRAY['uuid'], 'undelivered delta exists');
 SELECT has_function('public', 'apply_shopify_inventory_level', ARRAY['text','integer','timestamp with time zone','text'], 'apply exists');
+SELECT has_function('public', 'shopify_outbox_housekeeping', ARRAY[]::text[], 'housekeeping exists');
 SELECT has_function('public', 'claim_shopify_outbox', ARRAY['integer'], 'claim exists');
 SELECT has_function('public', 'complete_shopify_outbox', ARRAY['uuid','integer','timestamp with time zone'], 'complete exists');
 SELECT has_function('public', 'fail_shopify_outbox', ARRAY['uuid','text','text'], 'fail exists');
@@ -55,6 +56,9 @@ SELECT is(has_function_privilege('service_role', 'public.shopify_undelivered_del
 SELECT is(has_function_privilege('anon', 'public.apply_shopify_inventory_level(text,integer,timestamptz,text)', 'EXECUTE'), FALSE, 'anon cannot execute apply');
 SELECT is(has_function_privilege('authenticated', 'public.apply_shopify_inventory_level(text,integer,timestamptz,text)', 'EXECUTE'), FALSE, 'authenticated cannot execute apply');
 SELECT is(has_function_privilege('service_role', 'public.apply_shopify_inventory_level(text,integer,timestamptz,text)', 'EXECUTE'), TRUE, 'service_role can execute apply');
+SELECT is(has_function_privilege('anon', 'public.shopify_outbox_housekeeping()', 'EXECUTE'), FALSE, 'anon cannot execute housekeeping');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_outbox_housekeeping()', 'EXECUTE'), FALSE, 'authenticated cannot execute housekeeping');
+SELECT is(has_function_privilege('service_role', 'public.shopify_outbox_housekeeping()', 'EXECUTE'), TRUE, 'service_role can execute housekeeping');
 SELECT is(has_function_privilege('anon', 'public.claim_shopify_outbox(integer)', 'EXECUTE'), FALSE, 'anon cannot execute claim');
 SELECT is(has_function_privilege('authenticated', 'public.claim_shopify_outbox(integer)', 'EXECUTE'), FALSE, 'authenticated cannot execute claim');
 SELECT is(has_function_privilege('service_role', 'public.claim_shopify_outbox(integer)', 'EXECUTE'), TRUE, 'service_role can execute claim');
@@ -274,6 +278,61 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity
 SELECT is((SELECT array_agg(id::text) FROM public.claim_shopify_outbox(10)), ARRAY['c4000000-0000-0000-0000-0000000000b2'], 'next claim returns the second row');
 SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000b2', 7, '2026-12-02 00:02:00+00'))->>'outcome', 'applied', 'complete second row');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity still 7');
+
+-- Late complete of a requeued row while another row of the item is sending: no apply.
+DELETE FROM public.shopify_outbox;
+SELECT is((public.apply_shopify_inventory_level('inv-D', 10, '2026-12-03 00:00:00+00', 'reconcile'))->>'outcome', 'applied', 'inv-D back at 10');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, created_at) VALUES
+  ('c4000000-0000-0000-0000-0000000000f2', :'item_d', 'inv-D', -2, now() - interval '2 seconds'),
+  ('c4000000-0000-0000-0000-0000000000f1', :'item_d', 'inv-D', -1, now() - interval '1 second');
+SELECT is((public.apply_shopify_inventory_level('inv-D', 10, '2026-12-03 00:00:00+00', 'webhook'))->>'outcome', 'applied', 'apply with R2 and R1 pending');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity 7 before the interleaving');
+UPDATE public.shopify_outbox SET status = 'sending', attempts = 1, first_attempt_at = now(), claimed_at = now()
+  WHERE id = 'c4000000-0000-0000-0000-0000000000f2';
+UPDATE public.shopify_outbox SET status = 'pending', attempts = 1, first_attempt_at = now(), had_unknown_outcome = TRUE
+  WHERE id = 'c4000000-0000-0000-0000-0000000000f1';
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000f1', 9, '2026-12-04 00:00:00+00'))->>'outcome', 'sent',
+  'late complete of a requeued row reports sent without applying');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f1'), 'sent', 'late-completed row is sent');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity unchanged: the sending row delta is not lost');
+SELECT is((SELECT shopify_available FROM public.items WHERE id = :'item_d'), 10, 'shopify_available unchanged by the late complete');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000f2', 7, '2026-12-04 00:01:00+00'))->>'outcome', 'applied', 'complete of the sending row applies');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 7, 'quantity still 7');
+SELECT is(public.shopify_undelivered_delta(:'item_d'::uuid), 0, 'nothing undelivered');
+
+-- Late complete on failed / needs_review rows with a level: marks sent, no apply.
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, last_error) VALUES
+  ('c4000000-0000-0000-0000-0000000000f3', :'item_e', 'inv-E', -1, 'needs_review', 'timeout'),
+  ('c4000000-0000-0000-0000-0000000000f4', :'item_e', 'inv-E', -1, 'failed', 'bad');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000f3', 5, '2026-12-04 00:00:00+00'))->>'outcome', 'sent', 'late complete on needs_review');
+SELECT is((public.complete_shopify_outbox('c4000000-0000-0000-0000-0000000000f4', 5, '2026-12-04 00:00:00+00'))->>'outcome', 'sent', 'late complete on failed');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE status = 'sent' AND last_error IS NULL AND sent_at IS NOT NULL), 2, 'both sent, last_error cleared');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_e'), 0, 'late completes left quantity unchanged');
+
+-- fail leaves failed and needs_review rows alone.
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, last_error) VALUES
+  ('c4000000-0000-0000-0000-0000000000f5', :'item_e', 'inv-E', -1, 'failed', 'orig'),
+  ('c4000000-0000-0000-0000-0000000000f6', :'item_e', 'inv-E', -1, 'needs_review', 'orig');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000f5', 'late', 'unknown'), 'failed', 'fail on failed returns failed');
+SELECT is(public.fail_shopify_outbox('c4000000-0000-0000-0000-0000000000f6', 'late', 'retryable'), 'needs_review', 'fail on needs_review returns needs_review');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE last_error = 'orig' AND NOT had_unknown_outcome), 2, 'failed and needs_review rows untouched');
+
+-- Housekeeping, called directly.
+DELETE FROM public.shopify_outbox;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, first_attempt_at, claimed_at, had_unknown_outcome) VALUES
+  ('c4000000-0000-0000-0000-0000000000f7', :'item_e', 'inv-E', -1, 'sending', 1, now(), now() - interval '3 minutes', FALSE),
+  ('c4000000-0000-0000-0000-0000000000f8', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', NULL, TRUE),
+  ('c4000000-0000-0000-0000-0000000000f9', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', NULL, FALSE),
+  ('c4000000-0000-0000-0000-0000000000fa', :'item_e', 'inv-E', -1, 'sending', 1, now(), now(), FALSE);
+SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":1,"expired":2}'::jsonb, 'housekeeping returns the counts');
+SELECT is((SELECT status || '/' || had_unknown_outcome::text FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f7'), 'pending/true', 'stale sending row requeued and flagged');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f8'), 'needs_review', 'expired flagged row needs review');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f9'), 'failed', 'expired unflagged row failed');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000fa'), 'sending', 'fresh sending row untouched');
+SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":0,"expired":0}'::jsonb, 'second call is a no-op');
+DELETE FROM public.shopify_outbox;
 
 -- ---------------------------------------------------------------------------
 -- fail_shopify_outbox and undelivered delta statuses (item E).
