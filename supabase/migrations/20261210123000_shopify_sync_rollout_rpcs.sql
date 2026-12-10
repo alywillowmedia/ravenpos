@@ -243,7 +243,9 @@ $$;
 --  7. pause + alert (always, even when already paused); 8. un-void rows that an earlier
 --     restore voided, when this batch is that restore's pre-restore snapshot;
 --  9. item updates (ids nulled first so swapped ids cannot hit the unique index) + sync_log;
--- 10. void step (when requested), skipping rows un-voided in this call.
+-- 10. void step (when requested), only for the items this call actually restores
+--     (v_targets), skipping rows un-voided in this call. Un-void (step 8) covers every
+--     row stamped with p_batch_id on an item of the configured consignor, restored or not.
 -- Only items whose sync state changed since the snapshot (ids or sync_enabled differ) or
 -- that have outbox rows created after it are touched; never-synced items keep their
 -- quantity. Writes carry sync_origin = 'shopify' so nothing is queued.
@@ -357,7 +359,8 @@ BEGIN
         voided_by_restore_batch = NULL
     WHERE o.status = 'voided'
       AND o.voided_by_restore_batch = p_batch_id
-      AND o.item_id = ANY (v_set)
+      AND EXISTS (SELECT 1 FROM public.items it
+                  WHERE it.id = o.item_id AND it.consignor_id = v_consignor)
     RETURNING o.id
   )
   SELECT COALESCE(array_agg(id), ARRAY[]::uuid[]), COUNT(*)::integer
@@ -431,11 +434,7 @@ BEGIN
           voided_by_restore_batch = v_pre
       WHERE o.status IN ('pending', 'failed', 'needs_review')
         AND NOT (o.id = ANY (v_unvoided_ids))
-        AND o.item_id IN (
-          SELECT s.item_id
-          FROM public.shopify_sync_snapshots s
-          JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
-          WHERE s.batch_id = p_batch_id)
+        AND o.item_id = ANY (v_targets)
       RETURNING 1
     )
     SELECT COUNT(*)::integer INTO v_voided FROM v;
