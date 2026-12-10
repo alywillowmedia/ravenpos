@@ -21,6 +21,33 @@ AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
+-- Eligibility rule shared by claim, status ('stranded') and retry: the row's item
+-- belongs to the configured consignor AND (it is sync-enabled and still linked to the
+-- row's inventory item, OR the row is a reversal, which goes out by the inventory
+-- item id stored on the row even after the item was unlinked by a restore).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_outbox_row_eligible(
+  p_item_id uuid,
+  p_inventory_item_id text,
+  p_reason text
+)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.items it
+    JOIN public.shopify_config c ON c.is_active AND c.consignor_id = it.consignor_id
+    WHERE it.id = p_item_id
+      AND ((it.sync_enabled IS TRUE AND it.shopify_inventory_item_id = p_inventory_item_id)
+           OR p_reason = 'reversal')
+  );
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Apply Shopify's absolute available count to the linked item.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.apply_shopify_inventory_level(
@@ -188,14 +215,8 @@ BEGIN
     FROM public.shopify_outbox o
     WHERE o.status = 'pending'
       AND o.next_attempt_at <= now()
-      -- Only items that are currently synced and still linked to this inventory item:
-      -- after a restore, rows of unlinked/disabled items stay pending and are never sent.
-      AND EXISTS (
-        SELECT 1 FROM public.items it
-        WHERE it.id = o.item_id
-          AND it.sync_enabled IS TRUE
-          AND it.shopify_inventory_item_id = o.shopify_inventory_item_id
-      )
+      -- Rows of items that are not currently synced stay pending (see eligibility helper).
+      AND public.shopify_outbox_row_eligible(o.item_id, o.shopify_inventory_item_id, o.reason)
       AND NOT EXISTS (
         SELECT 1 FROM public.shopify_outbox s
         WHERE s.shopify_inventory_item_id = o.shopify_inventory_item_id
@@ -443,6 +464,11 @@ BEGIN
     'last_push_at', (SELECT MAX(sent_at) FROM public.shopify_outbox WHERE status = 'sent'),
     'last_webhook_at', (SELECT MAX(received_at) FROM public.shopify_webhook_events),
     'last_reconcile_at', (SELECT MAX(created_at) FROM public.sync_log WHERE direction = 'reconcile'),
+    'stranded', (
+      SELECT COUNT(*) FROM public.shopify_outbox o
+      WHERE o.status = 'pending'
+        AND NOT public.shopify_outbox_row_eligible(o.item_id, o.shopify_inventory_item_id, o.reason)
+    ),
     'open_alerts', (SELECT COUNT(*) FROM public.shopify_sync_alerts WHERE acknowledged_at IS NULL)
   );
 END;
@@ -452,6 +478,7 @@ $$;
 -- Privileges. Supabase default privileges grant EXECUTE to anon/authenticated/
 -- service_role explicitly, so revoke those by name as well as PUBLIC.
 -- ---------------------------------------------------------------------------
+REVOKE ALL ON FUNCTION public.shopify_outbox_row_eligible(uuid, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_undelivered_delta(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.apply_shopify_inventory_level(text, integer, timestamptz, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_outbox_housekeeping() FROM PUBLIC, anon, authenticated;
@@ -461,6 +488,7 @@ REVOKE ALL ON FUNCTION public.fail_shopify_outbox(uuid, text, text) FROM PUBLIC,
 REVOKE ALL ON FUNCTION public.shopify_reconcile_candidates(jsonb) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_sync_status() FROM PUBLIC, anon, authenticated;
 
+GRANT EXECUTE ON FUNCTION public.shopify_outbox_row_eligible(uuid, text, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_undelivered_delta(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.apply_shopify_inventory_level(text, integer, timestamptz, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_outbox_housekeeping() TO service_role;

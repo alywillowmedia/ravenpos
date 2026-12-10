@@ -46,6 +46,8 @@ CREATE TRIGGER items_shopify_sync_fields_guard
 
 REVOKE ALL ON FUNCTION public.items_shopify_sync_fields_guard() FROM PUBLIC, anon, authenticated;
 
+ALTER TABLE public.shopify_sync_snapshots ADD COLUMN IF NOT EXISTS note text;
+
 -- ---------------------------------------------------------------------------
 -- Snapshot every item of the configured consignor before anything changes.
 -- p_levels: [{"item_id": uuid, "available": int}]
@@ -140,6 +142,10 @@ BEGIN
        ) THEN
       RAISE EXCEPTION 'Item has open Shopify sync changes';
     END IF;
+    IF v_item.sync_enabled IS TRUE
+       AND v_item.shopify_inventory_item_id IS DISTINCT FROM v_new_inv THEN
+      RAISE EXCEPTION 'Disable sync before relinking';
+    END IF;
 
     UPDATE public.items
     SET shopify_product_id = v_link->>'shopify_product_id',
@@ -190,6 +196,17 @@ BEGIN
     RAISE EXCEPTION 'Item is not linked to Shopify: %', p_item_id;
   END IF;
 
+  -- Stale deltas must be voided first: otherwise they would be folded into the quantity
+  -- and/or sent to Shopify weeks late. Reversal rows are allowed (they are deliberate).
+  IF EXISTS (
+    SELECT 1 FROM public.shopify_outbox
+    WHERE item_id = v_item.id
+      AND status IN ('pending', 'sending', 'failed', 'needs_review')
+      AND reason IS DISTINCT FROM 'reversal'
+  ) THEN
+    RAISE EXCEPTION 'Item has open Shopify sync changes';
+  END IF;
+
   v_result := public.apply_shopify_inventory_level(
     v_item.shopify_inventory_item_id, p_available, p_shopify_updated_at, 'enable');
 
@@ -207,16 +224,25 @@ END;
 $$;
 
 -- ---------------------------------------------------------------------------
--- Restore a snapshot batch. Chosen order: CHECK FIRST, then pause. If any item of
--- the batch has a 'sending' row younger than 2 minutes the call raises before
--- changing anything. Admin procedure: pause, wait 2+ minutes, then restore.
--- Writes carry sync_origin = 'shopify' so nothing is queued.
+-- Restore a snapshot batch.
+-- * Serialised with claim by the advisory lock claim takes (by construction: both
+--   start with pg_advisory_xact_lock(hashtext('claim_shopify_outbox'))), so claim
+--   cannot hand out a row for an item this restore is rolling back.
+-- * Checks first, then acts: raises before changing anything if an item of the batch
+--   has a 'sending' row younger than 2 minutes (admin: pause, wait, then restore).
+--   Any raise rolls the whole call back.
+-- * First takes its own pre-restore snapshot (note 'pre-restore of <batch>'); restoring
+--   that returned batch undoes this restore.
+-- * Touches only items whose sync state changed since the snapshot (ids or sync_enabled
+--   differ) or that have outbox rows created after it. Never-synced items keep their
+--   current quantity. Writes carry sync_origin = 'shopify' so nothing is queued.
 -- ---------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.restore_shopify_sync_snapshot(uuid, boolean);
 CREATE OR REPLACE FUNCTION public.restore_shopify_sync_snapshot(
   p_batch_id uuid,
   p_void_pending boolean
 )
-RETURNS integer
+RETURNS jsonb
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
@@ -225,7 +251,11 @@ DECLARE
   v_consignor uuid;
   v_prev_origin text;
   v_count integer;
+  v_pre uuid;
+  v_set uuid[];
 BEGIN
+  PERFORM pg_advisory_xact_lock(hashtext('claim_shopify_outbox'));
+
   SELECT consignor_id INTO v_consignor FROM public.shopify_config WHERE is_active LIMIT 1;
   IF v_consignor IS NULL THEN
     RAISE EXCEPTION 'No active Shopify configuration';
@@ -246,38 +276,106 @@ BEGIN
     RAISE EXCEPTION 'Shopify sync changes are being sent; try again in a moment';
   END IF;
 
-  UPDATE public.shopify_config
-  SET sync_paused = true,
-      paused_reason = 'Snapshot restore',
-      paused_at = now()
-  WHERE is_active;
+  -- Items whose sync state changed since the snapshot, or touched by the outbox since.
+  SELECT COALESCE(array_agg(i.id), ARRAY[]::uuid[]) INTO v_set
+  FROM public.shopify_sync_snapshots s
+  JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
+  WHERE s.batch_id = p_batch_id
+    AND (
+      i.shopify_product_id IS DISTINCT FROM s.item_row->>'shopify_product_id'
+      OR i.shopify_variant_id IS DISTINCT FROM s.item_row->>'shopify_variant_id'
+      OR i.shopify_inventory_item_id IS DISTINCT FROM s.item_row->>'shopify_inventory_item_id'
+      OR COALESCE(i.sync_enabled, false)
+         IS DISTINCT FROM COALESCE((s.item_row->>'sync_enabled')::boolean, false)
+      OR EXISTS (SELECT 1 FROM public.shopify_outbox o
+                 WHERE o.item_id = i.id AND o.created_at > s.created_at)
+    );
+
+  -- An item outside the set must not hold an id this restore would assign.
+  IF EXISTS (
+    SELECT 1
+    FROM public.shopify_sync_snapshots s
+    JOIN public.items o ON o.id <> s.item_id AND NOT (o.id = ANY (v_set))
+    WHERE s.batch_id = p_batch_id
+      AND s.item_id = ANY (v_set)
+      AND (
+        (s.item_row->>'shopify_inventory_item_id' IS NOT NULL
+         AND o.shopify_inventory_item_id = s.item_row->>'shopify_inventory_item_id')
+        OR (s.item_row->>'shopify_variant_id' IS NOT NULL
+            AND o.shopify_variant_id = s.item_row->>'shopify_variant_id')
+      )
+  ) THEN
+    RAISE EXCEPTION 'Restore conflicts with another item linked to the same Shopify variant';
+  END IF;
+
+  -- Pre-restore snapshot of the configured consignor's items.
+  v_pre := public.snapshot_shopify_sync('[]'::jsonb);
+  UPDATE public.shopify_sync_snapshots
+  SET note = 'pre-restore of ' || p_batch_id::text
+  WHERE batch_id = v_pre;
+
+  PERFORM public.set_shopify_sync_paused(true, 'Snapshot restore of ' || p_batch_id::text);
 
   v_prev_origin := COALESCE(current_setting('ravenpos.sync_origin', true), '');
   PERFORM set_config('ravenpos.sync_origin', 'shopify', true);
-  UPDATE public.items i
-  SET quantity = (s.item_row->>'quantity')::integer,
-      shopify_product_id = s.item_row->>'shopify_product_id',
-      shopify_variant_id = s.item_row->>'shopify_variant_id',
-      shopify_inventory_item_id = s.item_row->>'shopify_inventory_item_id',
-      sync_enabled = COALESCE((s.item_row->>'sync_enabled')::boolean, false),
-      shopify_available = (s.item_row->>'shopify_available')::integer,
-      shopify_level_updated_at = (s.item_row->>'shopify_level_updated_at')::timestamptz
-  FROM public.shopify_sync_snapshots s
-  WHERE s.batch_id = p_batch_id
-    AND i.id = s.item_id
-    AND i.consignor_id = v_consignor;
-  GET DIAGNOSTICS v_count = ROW_COUNT;
+  WITH targets AS (
+    SELECT i.id, i.quantity AS old_quantity, s.item_row AS r
+    FROM public.shopify_sync_snapshots s
+    JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
+    WHERE s.batch_id = p_batch_id
+      AND i.id = ANY (v_set)
+      AND (
+        i.quantity IS DISTINCT FROM (s.item_row->>'quantity')::integer
+        OR i.shopify_product_id IS DISTINCT FROM s.item_row->>'shopify_product_id'
+        OR i.shopify_variant_id IS DISTINCT FROM s.item_row->>'shopify_variant_id'
+        OR i.shopify_inventory_item_id IS DISTINCT FROM s.item_row->>'shopify_inventory_item_id'
+        OR COALESCE(i.sync_enabled, false)
+           IS DISTINCT FROM COALESCE((s.item_row->>'sync_enabled')::boolean, false)
+        OR i.shopify_available IS DISTINCT FROM (s.item_row->>'shopify_available')::integer
+        OR i.shopify_level_updated_at
+           IS DISTINCT FROM (s.item_row->>'shopify_level_updated_at')::timestamptz
+      )
+    FOR UPDATE OF i
+  ),
+  upd AS (
+    UPDATE public.items i
+    SET quantity = (t.r->>'quantity')::integer,
+        shopify_product_id = t.r->>'shopify_product_id',
+        shopify_variant_id = t.r->>'shopify_variant_id',
+        shopify_inventory_item_id = t.r->>'shopify_inventory_item_id',
+        sync_enabled = COALESCE((t.r->>'sync_enabled')::boolean, false),
+        shopify_available = (t.r->>'shopify_available')::integer,
+        shopify_level_updated_at = (t.r->>'shopify_level_updated_at')::timestamptz
+    FROM targets t
+    WHERE i.id = t.id
+      AND i.consignor_id = v_consignor
+    RETURNING i.id, t.old_quantity, i.quantity AS new_quantity
+  ),
+  logged AS (
+    INSERT INTO public.sync_log (item_id, direction, old_quantity, new_quantity, success)
+    SELECT id, 'restore', old_quantity, new_quantity, true
+    FROM upd
+    WHERE old_quantity IS DISTINCT FROM new_quantity
+    RETURNING 1
+  )
+  SELECT COUNT(*)::integer INTO v_count FROM upd;
   PERFORM set_config('ravenpos.sync_origin', v_prev_origin, true);
 
+  -- Stale 'sending' rows become 'pending' (unknown outcome); with p_void_pending they
+  -- are then voided together with the other undelivered rows of the batch's items.
+  PERFORM public.shopify_outbox_housekeeping();
   IF p_void_pending IS TRUE THEN
     UPDATE public.shopify_outbox o
     SET status = 'voided'
     WHERE o.status IN ('pending', 'failed', 'needs_review')
       AND o.item_id IN (
-        SELECT s.item_id FROM public.shopify_sync_snapshots s WHERE s.batch_id = p_batch_id);
+        SELECT s.item_id
+        FROM public.shopify_sync_snapshots s
+        JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
+        WHERE s.batch_id = p_batch_id);
   END IF;
 
-  RETURN v_count;
+  RETURN jsonb_build_object('restored', v_count, 'pre_restore_batch_id', v_pre);
 END;
 $$;
 
@@ -302,7 +400,8 @@ BEGIN
   LOOP
     IF v_row.status = 'sent'
        AND NOT EXISTS (
-         SELECT 1 FROM public.shopify_outbox WHERE reverses_outbox_id = v_row.id
+         SELECT 1 FROM public.shopify_outbox
+         WHERE reverses_outbox_id = v_row.id AND status <> 'voided'
        ) THEN
       INSERT INTO public.shopify_outbox
         (item_id, shopify_inventory_item_id, delta, reverses_outbox_id, reason)
@@ -325,22 +424,29 @@ SET search_path = public
 AS $$
 DECLARE
   v_id uuid;
+  v_was_paused boolean;
 BEGIN
   IF p_paused IS NULL THEN
     RAISE EXCEPTION 'p_paused is required';
   END IF;
 
-  SELECT id INTO v_id FROM public.shopify_config WHERE is_active LIMIT 1 FOR UPDATE;
+  SELECT id, sync_paused INTO v_id, v_was_paused
+  FROM public.shopify_config WHERE is_active LIMIT 1 FOR UPDATE;
   IF v_id IS NULL THEN
     RAISE EXCEPTION 'No active Shopify configuration';
   END IF;
 
   IF p_paused THEN
     UPDATE public.shopify_config
-    SET sync_paused = true, paused_reason = p_reason, paused_at = now()
+    SET sync_paused = true,
+        paused_reason = p_reason,
+        paused_at = COALESCE(paused_at, now())
     WHERE id = v_id;
-    INSERT INTO public.shopify_sync_alerts (kind, detail)
-    VALUES ('sync_paused', jsonb_build_object('reason', p_reason));
+    -- One alert per pause: pausing an already paused sync only updates the reason.
+    IF v_was_paused IS NOT TRUE THEN
+      INSERT INTO public.shopify_sync_alerts (kind, detail)
+      VALUES ('sync_paused', jsonb_build_object('reason', p_reason));
+    END IF;
   ELSE
     UPDATE public.shopify_config
     SET sync_paused = false, paused_reason = NULL, paused_at = NULL
@@ -360,17 +466,43 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
+DECLARE
+  v_row public.shopify_outbox%ROWTYPE;
 BEGIN
+  SELECT * INTO v_row FROM public.shopify_outbox
+  WHERE id = p_id AND status = 'failed' AND had_unknown_outcome = false
+  FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Outbox row cannot be retried: %', p_id;
+  END IF;
+  IF NOT public.shopify_outbox_row_eligible(
+       v_row.item_id, v_row.shopify_inventory_item_id, v_row.reason) THEN
+    RAISE EXCEPTION 'Item is not synced with Shopify';
+  END IF;
+
   UPDATE public.shopify_outbox
   SET status = 'pending',
       next_attempt_at = now(),
       attempts = 0,
       first_attempt_at = NULL
+  WHERE id = p_id;
+END;
+$$;
+
+-- Void an undelivered row (e.g. one stranded by a restore).
+CREATE OR REPLACE FUNCTION public.void_shopify_outbox(p_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+  UPDATE public.shopify_outbox
+  SET status = 'voided'
   WHERE id = p_id
-    AND status = 'failed'
-    AND had_unknown_outcome = false;
+    AND status IN ('pending', 'failed', 'needs_review');
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'Outbox row cannot be retried: %', p_id;
+    RAISE EXCEPTION 'Only undelivered changes can be voided';
   END IF;
 END;
 $$;
@@ -419,8 +551,11 @@ BEGIN
     SET status = 'sent', sent_at = now(), last_error = NULL
     WHERE id = p_id;
   ELSE
-    INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, reason)
-    VALUES (v_row.item_id, v_row.shopify_inventory_item_id, v_row.delta, 'resend');
+    INSERT INTO public.shopify_outbox
+      (item_id, shopify_inventory_item_id, delta, reason, reverses_outbox_id)
+    VALUES (v_row.item_id, v_row.shopify_inventory_item_id, v_row.delta,
+            CASE WHEN v_row.reason = 'reversal' THEN 'reversal' ELSE 'resend' END,
+            CASE WHEN v_row.reason = 'reversal' THEN v_row.reverses_outbox_id END);
     UPDATE public.shopify_outbox SET status = 'voided' WHERE id = p_id;
   END IF;
 END;
@@ -438,6 +573,7 @@ REVOKE ALL ON FUNCTION public.set_shopify_sync_paused(boolean, text) FROM PUBLIC
 REVOKE ALL ON FUNCTION public.retry_shopify_outbox(uuid) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_recent_alert_exists(text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.resolve_shopify_outbox(uuid, text) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.void_shopify_outbox(uuid) FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.snapshot_shopify_sync(jsonb) TO service_role;
 GRANT EXECUTE ON FUNCTION public.link_shopify_items(uuid, jsonb) TO service_role;
@@ -448,3 +584,4 @@ GRANT EXECUTE ON FUNCTION public.set_shopify_sync_paused(boolean, text) TO servi
 GRANT EXECUTE ON FUNCTION public.retry_shopify_outbox(uuid) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_recent_alert_exists(text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.resolve_shopify_outbox(uuid, text) TO service_role;
+GRANT EXECUTE ON FUNCTION public.void_shopify_outbox(uuid) TO service_role;
