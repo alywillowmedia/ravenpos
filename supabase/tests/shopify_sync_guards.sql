@@ -111,6 +111,22 @@ SELECT lives_ok(
   'unlinked items of other vendors stay editable'
 );
 
+-- Every outcome the webhook handler or apply_shopify_inventory_level can store is allowed.
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-received', 'received')$$, 'webhook event outcome received is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-applied', 'applied')$$, 'webhook event outcome applied is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-stale', 'stale')$$, 'webhook event outcome stale is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-deferred', 'deferred')$$, 'webhook event outcome deferred is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-unknown_item', 'unknown_item')$$, 'webhook event outcome unknown_item is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-not_enabled', 'not_enabled')$$, 'webhook event outcome not_enabled is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-untracked', 'untracked')$$, 'webhook event outcome untracked is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-wrong_location', 'wrong_location')$$, 'webhook event outcome wrong_location is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-paused', 'paused')$$, 'webhook event outcome paused is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-ignored_topic', 'ignored_topic')$$, 'webhook event outcome ignored_topic is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-bad_payload', 'bad_payload')$$, 'webhook event outcome bad_payload is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-error', 'error')$$, 'webhook event outcome error is allowed');
+SELECT throws_ok($$INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('outcome-bogus', 'bogus')$$, '23514', NULL, 'an unknown webhook event outcome is rejected');
+DELETE FROM public.shopify_webhook_events WHERE webhook_id LIKE 'outcome-%';
+
 -- Visibility and write access per role.
 INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta)
 VALUES (:'aly_item1', 'inv-1', -1);

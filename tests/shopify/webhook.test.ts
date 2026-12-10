@@ -5,13 +5,14 @@ import { shopDomain } from '../../supabase/functions/_shared/shopifySync/client.
 import { SyncDbError } from '../../supabase/functions/_shared/shopifySync/types.ts';
 
 const SECRET = 'test-secret';
+const NOW = Date.parse('2026-12-10T12:00:00Z');
 const config = { storeName: 'demo', locationId: '777', consignorId: 'c', syncPaused: false, webhookSubscriptionId: null };
 const sign = (body: string, secret = SECRET) => createHmac('sha256', secret).update(body).digest('base64');
 
 const payload = (over: Record<string, unknown> = {}) =>
     JSON.stringify({ inventory_item_id: 555, location_id: 777, available: 7, updated_at: '2026-12-10T10:00:00Z', ...over });
 
-function setup(opts: { cfg?: typeof config | null; rpc?: (args: Record<string, unknown>) => unknown; secret?: string } = {}) {
+function setup(opts: { cfg?: typeof config | null; rpc?: (args: Record<string, unknown>) => unknown; secret?: string; failUpdate?: (values: Record<string, unknown>) => boolean } = {}) {
     const events = new Map<string, Record<string, unknown>>();
     const rpcCalls: Record<string, unknown>[] = [];
     const db = {
@@ -27,12 +28,13 @@ function setup(opts: { cfg?: typeof config | null; rpc?: (args: Record<string, u
             events.set(row.webhook_id as string, { ...row });
         }),
         update: vi.fn(async (_t: string, match: Record<string, unknown>, values: Record<string, unknown>) => {
+            if (opts.failUpdate?.(values)) throw new SyncDbError('update failed', 'XX000');
             Object.assign(events.get(match.webhook_id as string)!, values);
         }),
         selectOne: vi.fn(async (_t: string, match: Record<string, unknown>) => events.get(match.webhook_id as string) ?? null),
         getConfig: vi.fn(async () => (opts.cfg === undefined ? config : opts.cfg)),
     };
-    const deps = { db: db as never, clientSecret: opts.secret ?? SECRET };
+    const deps = { db: db as never, clientSecret: opts.secret ?? SECRET, now: () => NOW };
     const send = (body: string, over: Record<string, string | undefined> = {}) =>
         handleInventoryWebhook(deps, {
             rawBody: body,
@@ -71,7 +73,7 @@ describe('handleInventoryWebhook', () => {
         const res = await t.send(payload());
         expect(res).toEqual({ status: 200, outcome: 'applied' });
         expect(t.rpcCalls).toEqual([
-            { p_shopify_inventory_item_id: '555', p_available: 7, p_shopify_updated_at: '2026-12-10T10:00:00Z', p_source: 'webhook' },
+            { p_inventory_item_id: '555', p_available: 7, p_shopify_updated_at: '2026-12-10T10:00:00Z', p_source: 'webhook' },
         ]);
         expect(t.events.get('wh-1')).toMatchObject({
             outcome: 'applied',
@@ -184,7 +186,7 @@ describe('handleInventoryWebhook', () => {
     it('passes a large inventory_item_id as the exact digit string', async () => {
         const t = setup();
         await t.send('{"inventory_item_id":49012345678901,"location_id":777,"available":3,"updated_at":"2026-12-10T10:00:00Z"}');
-        expect(t.rpcCalls[0].p_shopify_inventory_item_id).toBe('49012345678901');
+        expect(t.rpcCalls[0].p_inventory_item_id).toBe('49012345678901');
     });
 
     it('returns 500 and records error when the RPC throws, then reprocesses the same webhook id', async () => {
@@ -201,5 +203,87 @@ describe('handleInventoryWebhook', () => {
         expect(await t.send(payload())).toEqual({ status: 200, outcome: 'applied' });
         expect(t.events.get('wh-1')!.outcome).toBe('applied');
         expect(t.rpcCalls).toHaveLength(2);
+    });
+
+    it('answers duplicate for a fresh received row without calling the RPC', async () => {
+        const t = setup();
+        t.events.set('wh-1', { webhook_id: 'wh-1', outcome: 'received', received_at: new Date(NOW - 30_000).toISOString() });
+        expect(await t.send(payload())).toEqual({ status: 200, outcome: 'duplicate' });
+        expect(t.rpcCalls).toHaveLength(0);
+    });
+
+    it('reprocesses a received row older than 2 minutes and refreshes received_at', async () => {
+        const t = setup();
+        t.events.set('wh-1', { webhook_id: 'wh-1', outcome: 'received', received_at: new Date(NOW - 121_000).toISOString() });
+        expect(await t.send(payload())).toEqual({ status: 200, outcome: 'applied' });
+        expect(t.rpcCalls).toHaveLength(1);
+        expect(t.events.get('wh-1')!.received_at).toBe(new Date(NOW).toISOString());
+    });
+
+    it('stores the parsed payload columns before calling the RPC', async () => {
+        let seen: Record<string, unknown> | undefined;
+        const t = setup();
+        t.db.rpc.mockImplementationOnce(async () => {
+            seen = { ...t.events.get('wh-1') };
+            return { outcome: 'applied' };
+        });
+        await t.send(payload());
+        expect(seen).toMatchObject({ inventory_item_id: '555', location_id: '777', available: 7, outcome: 'received' });
+    });
+
+    it('returns 500 and attempts outcome error when the final outcome update throws', async () => {
+        const t = setup({ failUpdate: (v) => v.outcome === 'applied' });
+        expect(await t.send(payload())).toEqual({ status: 500, outcome: 'error' });
+        expect(t.events.get('wh-1')!.outcome).toBe('error');
+    });
+
+    it('still returns 500 when the error update itself throws', async () => {
+        const t = setup({ failUpdate: (v) => v.outcome === 'applied' || v.outcome === 'error' });
+        expect(await t.send(payload())).toEqual({ status: 500, outcome: 'error' });
+    });
+
+    it('returns 500 when the RPC returns no usable outcome', async () => {
+        for (const r of [null, {}, { outcome: 5 }, 'applied']) {
+            const t = setup({ rpc: () => r });
+            expect(await t.send(payload())).toEqual({ status: 500, outcome: 'error' });
+            expect(t.events.get('wh-1')!.outcome).toBe('error');
+        }
+    });
+
+    it('answers bad_payload for available as string, float or beyond int32, and ids above 2^53', async () => {
+        const bodies = [
+            payload({ available: '7' }),
+            payload({ available: 7.5 }),
+            payload({ available: 2147483648 }),
+            payload({ available: -2147483649 }),
+            '{"inventory_item_id":9007199254740993,"location_id":777,"available":1,"updated_at":"2026-12-10T10:00:00Z"}',
+            payload({ updated_at: '2026-12-10' }),
+            payload({ updated_at: 'Dec 10 2026' }),
+        ];
+        for (const body of bodies) {
+            const t = setup();
+            expect(await t.send(body)).toEqual({ status: 200, outcome: 'bad_payload' });
+        }
+        const ok = setup();
+        expect((await ok.send(payload({ available: -2147483648, updated_at: '2026-12-10T10:00:00.123+02:00' }))).outcome).toBe('applied');
+    });
+
+    it('answers wrong_location for a null location and ignored_topic for a missing topic', async () => {
+        expect((await setup().send(payload({ location_id: null }))).outcome).toBe('wrong_location');
+        expect((await setup().send(payload(), { 'x-shopify-topic': undefined })).outcome).toBe('ignored_topic');
+    });
+
+    it('401s on a duplicated or whitespace-padded HMAC header (rejected, not trimmed)', async () => {
+        const t = setup();
+        const sig = sign(payload());
+        expect((await t.send(payload(), { 'x-shopify-hmac-sha256': `${sig}, ${sig}` })).status).toBe(401);
+        expect((await t.send(payload(), { 'x-shopify-hmac-sha256': ` ${sig} ` })).status).toBe(401);
+        expect(t.db.insert).not.toHaveBeenCalled();
+    });
+
+    it('401s with a whitespace-only secret', async () => {
+        const t = setup({ secret: '   ' });
+        const body = payload();
+        expect((await t.send(body, { 'x-shopify-hmac-sha256': sign(body, '   ') })).status).toBe(401);
     });
 });

@@ -4,7 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 // Scans every .ts file under supabase/functions. The legacy Shopify functions
 // (push-to-shopify, force-sync-from-shopify, import-shopify-products,
-// get-shopify-locations, shopify-webhook, _shared/shopify.ts) still exist today,
+// get-shopify-locations, _shared/shopify.ts) still exist today (shopify-webhook was
+// already replaced by the new handler),
 // so assertions they currently violate are marked `it.fails`. Task 11 removes the
 // legacy functions; at that point Vitest reports each `it.fails` as a failure
 // ("expected to fail but passed") and Task 11 must flip them to plain `it`.

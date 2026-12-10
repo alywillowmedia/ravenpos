@@ -114,6 +114,13 @@ SELECT is((public.apply_shopify_inventory_level('inv-A', 7, '2026-12-01 11:00:00
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 6, 'quantity is available + undelivered (7 + -1)');
 SELECT is((SELECT shopify_available FROM public.items WHERE id = :'item_a'), 7, 'shopify_available is 7');
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'item_a'), 1, 'apply did not queue a second row');
+-- PostgREST calls RPCs by argument name: pin the parameter names the webhook handler uses.
+SELECT is((public.apply_shopify_inventory_level(
+    p_inventory_item_id => 'inv-A',
+    p_available => 7,
+    p_shopify_updated_at => '2026-12-01 11:30:00+00',
+    p_source => 'webhook'))->>'outcome',
+  'applied', 'apply_shopify_inventory_level accepts the named arguments the webhook handler sends');
 
 -- ---------------------------------------------------------------------------
 -- claim, deferred webhook, complete.

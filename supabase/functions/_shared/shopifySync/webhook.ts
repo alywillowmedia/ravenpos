@@ -4,13 +4,20 @@
 import { shopDomain } from './client.ts'
 import { SyncDbError, type SyncDb } from './types.ts'
 
-export type WebhookDeps = { db: SyncDb; clientSecret: string }
+export type WebhookDeps = { db: SyncDb; clientSecret: string; now: () => number }
 export type WebhookResult = { status: 200 | 401 | 500; outcome: string }
 
 const TOPIC = 'inventory_levels/update'
 const EVENTS_TABLE = 'shopify_webhook_events'
+// A 'received' row older than this was abandoned (function killed, or the final update failed).
+const STALE_RECEIVED_MS = 2 * 60 * 1000
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/
+const INT32_MIN = -2147483648
+const INT32_MAX = 2147483647
 
 function decodeBase64(value: string): Uint8Array | null {
+    // atob tolerates whitespace and missing padding; Shopify's header has neither.
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null
     try {
         const bin = atob(value)
         const out = new Uint8Array(bin.length)
@@ -23,8 +30,9 @@ function decodeBase64(value: string): Uint8Array | null {
 
 /** Base64 HMAC-SHA256 of the exact raw body, compared in constant time. Never throws; an empty secret never verifies. */
 export async function verifyHmac(rawBody: string, headerValue: string | null, secret: string): Promise<boolean> {
-    if (!secret || !headerValue) return false
-    const provided = decodeBase64(headerValue.trim())
+    if (!secret || !secret.trim() || !headerValue) return false
+    // No trimming: a padded or doubled header is not Shopify's header.
+    const provided = decodeBase64(headerValue)
     if (!provided || provided.length === 0) return false
     const enc = new TextEncoder()
     const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
@@ -60,10 +68,10 @@ function parsePayload(rawBody: string): Parsed | null {
     const d = data as Record<string, unknown>
     const inventoryItemId = idToString(d.inventory_item_id)
     if (!inventoryItemId) return null
-    if (typeof d.updated_at !== 'string' || Number.isNaN(Date.parse(d.updated_at))) return null
+    if (typeof d.updated_at !== 'string' || !ISO_DATE_TIME.test(d.updated_at) || Number.isNaN(Date.parse(d.updated_at))) return null
     let available: number | null
     if (d.available === null) available = null
-    else if (typeof d.available === 'number' && Number.isSafeInteger(d.available)) available = d.available
+    else if (typeof d.available === 'number' && Number.isInteger(d.available) && d.available >= INT32_MIN && d.available <= INT32_MAX) available = d.available
     else return null
     return {
         inventoryItemId,
@@ -101,10 +109,13 @@ export async function handleInventoryWebhook(
             await db.insert(EVENTS_TABLE, { webhook_id: webhookId, topic, shop_domain: shop, outcome: 'received' })
         } catch (e) {
             if (!(e instanceof SyncDbError) || e.code !== '23505') throw e
-            const existing = await db.selectOne<{ outcome: string }>(EVENTS_TABLE, match, 'outcome')
-            // A delivery that failed earlier is retried by Shopify: process it again.
-            if (!existing || existing.outcome !== 'error') return { status: 200, outcome: 'duplicate' }
-            await db.update(EVENTS_TABLE, match, { outcome: 'received' })
+            const existing = await db.selectOne<{ outcome: string; received_at: string | null }>(EVENTS_TABLE, match, 'outcome, received_at')
+            // Reprocess a delivery that failed earlier, or one abandoned mid-processing. A fresh 'received'
+            // row is a concurrent delivery. The 15-minute reconcile is the backstop for anything dropped.
+            const receivedAt = existing?.received_at ? Date.parse(existing.received_at) : Number.NaN
+            const abandoned = existing?.outcome === 'received' && !(deps.now() - receivedAt <= STALE_RECEIVED_MS)
+            if (!existing || (existing.outcome !== 'error' && !abandoned)) return { status: 200, outcome: 'duplicate' }
+            await db.update(EVENTS_TABLE, match, { outcome: 'received', received_at: new Date(deps.now()).toISOString() })
         }
     } catch (e) {
         console.error('shopify-webhook: could not record event:', e instanceof Error ? e.message : 'unknown error')
@@ -129,12 +140,15 @@ export async function handleInventoryWebhook(
             shopify_updated_at: p.updatedAt,
         }
 
+        // Record what was received before acting on it.
+        await db.update(EVENTS_TABLE, match, details)
+
         if (p.available === null) return await finish('untracked', details)
         if (p.locationId !== String(config.locationId)) return await finish('wrong_location', details)
         if (config.syncPaused) return await finish('paused', details)
 
         const result = await db.rpc<{ outcome?: unknown } | null>('apply_shopify_inventory_level', {
-            p_shopify_inventory_item_id: p.inventoryItemId,
+            p_inventory_item_id: p.inventoryItemId,
             p_available: p.available,
             p_shopify_updated_at: p.updatedAt,
             p_source: 'webhook',
