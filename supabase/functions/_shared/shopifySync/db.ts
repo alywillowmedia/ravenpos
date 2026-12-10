@@ -18,6 +18,19 @@ export function createSyncDb(client: ReturnType<typeof createServiceClient>): Sy
             const { error } = await client.from(table).insert(row)
             if (error) throw new SyncDbError(`insert into ${table} failed: ${error.message}`, error.code)
         },
+        async update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void> {
+            let q = client.from(table).update(values)
+            for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
+            const { error } = await q
+            if (error) throw new SyncDbError(`update ${table} failed: ${error.message}`, error.code)
+        },
+        async selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null> {
+            let q = client.from(table).select(columns)
+            for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
+            const { data, error } = await q.maybeSingle()
+            if (error) throw new SyncDbError(`select from ${table} failed: ${error.message}`, error.code)
+            return (data as T | null) ?? null
+        },
         async getConfig() {
             const { data, error } = await client
                 .from('shopify_config')

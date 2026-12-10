@@ -1,162 +1,41 @@
 // Supabase Edge Function: shopify-webhook
-// Receives inventory update webhooks from Shopify and updates RavenPOS
+// Receives Shopify inventory_levels/update webhooks. Public (verify_jwt = false): the HMAC
+// signature check in handleInventoryWebhook is the only gate. Shopify is not a browser, so no CORS.
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { corsHeaders } from '../_shared/cors.ts'
-import { verifyShopifyWebhook } from '../_shared/shopify.ts'
+import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
+import { handleInventoryWebhook } from '../_shared/shopifySync/webhook.ts'
 
-interface InventoryLevelUpdate {
-    inventory_item_id: number;
-    location_id: number;
-    available: number;
-    updated_at: string;
-}
+const MAX_BODY_BYTES = 256 * 1024
+
+const json = (body: unknown, status: number) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 
 Deno.serve(async (req) => {
-    // Handle CORS preflight
-    if (req.method === 'OPTIONS') {
-        return new Response('ok', { headers: corsHeaders })
+    if (req.method !== 'POST') {
+        return json({ error: 'Method not allowed' }, 405)
     }
 
     try {
-        // Get the raw body for HMAC verification
-        const payload = await req.text()
-
-        // Verify webhook signature
-        const hmacHeader = req.headers.get('X-Shopify-Hmac-SHA256')
-        if (!hmacHeader) {
-            console.error('Missing HMAC header')
-            return new Response(
-                JSON.stringify({ error: 'Missing signature' }),
-                { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
+        // Raw body first: the signature covers the exact bytes.
+        const rawBody = await req.text()
+        if (new TextEncoder().encode(rawBody).length > MAX_BODY_BYTES) {
+            return json({ error: 'Payload too large' }, 413)
         }
 
-        const isValid = await verifyShopifyWebhook(payload, hmacHeader)
-        if (!isValid) {
-            console.error('Invalid webhook signature')
-            return new Response(
-                JSON.stringify({ error: 'Invalid signature' }),
-                { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
-        }
-
-        // Parse the webhook payload
-        const data: InventoryLevelUpdate = JSON.parse(payload)
-        console.log('Received inventory update:', data)
-
-        // Initialize Supabase client
-        const supabaseUrl = Deno.env.get('SUPABASE_URL')!
-        const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!
-        const supabase = createClient(supabaseUrl, supabaseServiceKey)
-
-        // Find the item by shopify_inventory_item_id
-        const { data: item, error: fetchError } = await supabase
-            .from('items')
-            .select('id, sku, name, quantity, sync_enabled, last_sync_source, last_synced_at')
-            .eq('shopify_inventory_item_id', String(data.inventory_item_id))
-            .single()
-
-        if (fetchError || !item) {
-            console.log('Item not found for inventory_item_id:', data.inventory_item_id)
-            // Not an error - item might not be synced
-            return new Response(
-                JSON.stringify({ success: true, message: 'Item not found, skipping' }),
-                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
-        }
-
-        if (!item.sync_enabled) {
-            console.log('Sync disabled for item:', item.sku)
-            return new Response(
-                JSON.stringify({ success: true, message: 'Sync disabled for item' }),
-                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
-        }
-
-        // Loop prevention: Skip if this is an echo of our own push
-        if (item.last_sync_source === 'ravenpos' && item.last_synced_at) {
-            const lastSyncTime = new Date(item.last_synced_at).getTime()
-            const now = Date.now()
-            const timeSinceSync = now - lastSyncTime
-
-            // If last sync was from RavenPOS and within 10 seconds, skip
-            if (timeSinceSync < 10000) {
-                console.log('Skipping webhook - appears to be echo of RavenPOS push')
-                return new Response(
-                    JSON.stringify({ success: true, message: 'Skipped - echo prevention' }),
-                    { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-                )
-            }
-        }
-
-        // Check if quantity actually changed
-        if (item.quantity === data.available) {
-            console.log('Quantity unchanged, skipping')
-            return new Response(
-                JSON.stringify({ success: true, message: 'Quantity unchanged' }),
-                { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
-        }
-
-        const oldQuantity = item.quantity
-
-        // Update the item
-        const { error: updateError } = await supabase
-            .from('items')
-            .update({
-                quantity: data.available,
-                last_sync_source: 'shopify',
-                last_synced_at: new Date().toISOString()
-            })
-            .eq('id', item.id)
-
-        if (updateError) {
-            console.error('Failed to update item:', updateError.message)
-
-            // Log failed sync
-            await supabase.from('sync_log').insert({
-                item_id: item.id,
-                direction: 'webhook_from_shopify',
-                old_quantity: oldQuantity,
-                new_quantity: data.available,
-                success: false,
-                error_message: updateError.message
-            })
-
-            return new Response(
-                JSON.stringify({ error: updateError.message }),
-                { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-            )
-        }
-
-        // Log successful sync
-        await supabase.from('sync_log').insert({
-            item_id: item.id,
-            direction: 'webhook_from_shopify',
-            old_quantity: oldQuantity,
-            new_quantity: data.available,
-            success: true
+        const headers: Record<string, string | undefined> = {}
+        req.headers.forEach((value, name) => {
+            headers[name.toLowerCase()] = value
         })
 
-        console.log(`Updated ${item.sku}: ${oldQuantity} → ${data.available}`)
-
-        return new Response(
-            JSON.stringify({
-                success: true,
-                item_id: item.id,
-                sku: item.sku,
-                old_quantity: oldQuantity,
-                new_quantity: data.available
-            }),
-            { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        const db = createSyncDb(createServiceClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!))
+        const result = await handleInventoryWebhook(
+            { db, clientSecret: Deno.env.get('SHOPIFY_CLIENT_SECRET') ?? '' },
+            { rawBody, headers },
         )
-
+        console.log(`shopify-webhook: ${result.outcome} (${headers['x-shopify-webhook-id'] ?? 'no id'})`)
+        return json({ outcome: result.outcome }, result.status)
     } catch (error) {
-        console.error('Webhook error:', error)
-        return new Response(
-            JSON.stringify({ error: error.message }),
-            { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        )
+        console.error('shopify-webhook error:', error instanceof Error ? error.message : 'unknown error')
+        return json({ error: 'Internal error' }, 500)
     }
 })

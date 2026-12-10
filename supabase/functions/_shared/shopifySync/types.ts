@@ -76,6 +76,10 @@ export type AllowedOperation = (typeof ALLOWED_OPERATIONS)[number];
 export type SyncDb = {
     rpc<T>(fn: string, args?: Record<string, unknown>): Promise<T>;
     insert(table: string, row: Record<string, unknown>): Promise<void>;
+    /** Updates rows matching every `match` column (equality). */
+    update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void>;
+    /** Returns the one row matching every `match` column, or null. */
+    selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null>;
     getConfig(): Promise<{
         storeName: string;
         locationId: string;

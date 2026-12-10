@@ -162,6 +162,11 @@ function requirePayload(data: Json, key: string): Json {
     return payload;
 }
 
+/** The shop's canonical host name, for comparing against the webhook shop-domain header. */
+export function shopDomain(storeName: string): string {
+    return `${storeName.trim().toLowerCase()}.myshopify.com`;
+}
+
 type Runner = (operationName: string, variables: Record<string, unknown>) => Promise<Json>;
 
 function isClassified(e: unknown): boolean {
