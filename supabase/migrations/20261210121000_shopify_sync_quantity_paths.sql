@@ -1,6 +1,6 @@
 -- Shopify sync quantity paths: stale-write guard, outbox trigger, adjust RPC.
 -- Idempotent: safe to re-apply. Every trigger is a no-op for items that are not
--- sync-enabled.
+-- synced (sync_enabled and the sync consignor; legacy flags elsewhere are inert).
 
 -- ---------------------------------------------------------------------------
 -- Best-effort worker kick. Never raises; silent when pg_net or settings are missing.
@@ -52,6 +52,7 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   IF OLD.sync_enabled IS TRUE
+     AND OLD.consignor_id = public.shopify_sync_consignor_id()
      AND NEW.quantity IS DISTINCT FROM OLD.quantity
      AND current_user IN ('authenticated', 'anon') THEN
     RAISE EXCEPTION 'This item is synced with Shopify. Use an adjustment instead of setting the quantity.'
@@ -83,6 +84,7 @@ DECLARE
 BEGIN
   IF NEW.quantity IS DISTINCT FROM OLD.quantity
      AND NEW.sync_enabled IS TRUE
+     AND NEW.consignor_id = public.shopify_sync_consignor_id()
      AND NEW.shopify_inventory_item_id IS NOT NULL
      AND COALESCE(current_setting('ravenpos.sync_origin', true), '') <> 'shopify' THEN
     v_delta := COALESCE(NEW.quantity, 0) - COALESCE(OLD.quantity, 0);
@@ -135,7 +137,8 @@ BEGIN
     RAISE EXCEPTION 'Not allowed';
   END IF;
 
-  IF v_item.sync_enabled IS NOT TRUE THEN
+  IF v_item.sync_enabled IS NOT TRUE
+     OR v_item.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id() THEN
     RAISE EXCEPTION 'Item is not synced with Shopify';
   END IF;
   IF p_delta IS NULL OR p_delta = 0 THEN

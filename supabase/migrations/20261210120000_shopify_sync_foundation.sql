@@ -2,6 +2,43 @@
 -- Idempotent: safe to re-apply.
 
 -- ---------------------------------------------------------------------------
+-- Pre-flight, before anything else runs: the unique index on items.shopify_inventory_item_id
+-- below covers the sync consignor's rows only. Duplicates among THOSE rows would abort it;
+-- say so plainly (counts only) instead of failing with a bare index error. Legacy flags on
+-- other vendors' items are ignored by the sync and never counted or changed. Nothing is
+-- modified or deleted here.
+-- ---------------------------------------------------------------------------
+DO $$
+DECLARE
+  v_dupes integer;
+BEGIN
+  SELECT COUNT(*) INTO v_dupes FROM (
+    SELECT shopify_inventory_item_id FROM public.items
+    WHERE shopify_inventory_item_id IS NOT NULL
+      AND consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+    GROUP BY shopify_inventory_item_id HAVING COUNT(*) > 1
+  ) d;
+  IF v_dupes > 0 THEN
+    RAISE EXCEPTION 'Cannot add the unique Shopify inventory item index: % inventory item ids are shared by several items of the sync vendor. Resolve the duplicates first.', v_dupes;
+  END IF;
+END $$;
+
+-- ---------------------------------------------------------------------------
+-- The one vendor the sync belongs to. A "synced item" everywhere in SQL is
+-- sync_enabled IS TRUE AND consignor_id = public.shopify_sync_consignor_id(); flags left on
+-- other vendors' items by the retired sync are inert. Same literal as the shopify_config
+-- CHECK below. Not secret: triggers run as the invoking role, so clients need EXECUTE.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_sync_consignor_id()
+RETURNS uuid
+LANGUAGE sql
+IMMUTABLE
+AS $$ SELECT '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'::uuid $$;
+
+REVOKE ALL ON FUNCTION public.shopify_sync_consignor_id() FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.shopify_sync_consignor_id() TO authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
 -- shopify_config: tied to one consignor, paused by default, admin-only.
 -- Rows written by the old setup page are kept: on the first run they are attributed to the
 -- Alywillow consignor and deactivated (the old integration's settings are not this feature's
@@ -59,30 +96,24 @@ ALTER TABLE public.items
   ADD COLUMN IF NOT EXISTS shopify_level_updated_at timestamptz;
 
 -- items.shopify_inventory_item_id is a legacy column (migration 013) that the old import may have
--- filled. Duplicates would abort the unique index; say so plainly (counts only) instead of
--- failing with a bare index error. Nothing is changed or deleted here.
+-- filled. The unique index below covers the sync consignor's rows only (see the top of this file).
 DO $$
-DECLARE
-  v_dupes integer;
 BEGIN
-  IF NOT EXISTS (
+  -- The first version of this index covered every consignor. Replace it when its predicate
+  -- does not name the sync consignor. Nothing is changed in items.
+  IF EXISTS (
     SELECT 1 FROM pg_indexes
     WHERE schemaname = 'public' AND indexname = 'items_shopify_inventory_item_id_key'
+      AND indexdef NOT LIKE '%3b8c16cc-b807-4c03-a9ed-de7bdb74ead8%'
   ) THEN
-    SELECT COUNT(*) INTO v_dupes FROM (
-      SELECT shopify_inventory_item_id FROM public.items
-      WHERE shopify_inventory_item_id IS NOT NULL
-      GROUP BY shopify_inventory_item_id HAVING COUNT(*) > 1
-    ) d;
-    IF v_dupes > 0 THEN
-      RAISE EXCEPTION 'Cannot add the unique Shopify inventory item index: % inventory item ids are shared by several items. Resolve the legacy duplicates first.', v_dupes;
-    END IF;
+    DROP INDEX public.items_shopify_inventory_item_id_key;
   END IF;
 END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS items_shopify_inventory_item_id_key
   ON public.items (shopify_inventory_item_id)
-  WHERE shopify_inventory_item_id IS NOT NULL;
+  WHERE shopify_inventory_item_id IS NOT NULL
+    AND consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
 
 -- ---------------------------------------------------------------------------
 -- New tables.

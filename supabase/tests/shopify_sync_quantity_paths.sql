@@ -179,5 +179,33 @@ RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE shopify_inventory_item_id = 'inv-B' AND item_id IS NULL), 1,
   'pending outbox row survives with item_id NULL');
 
+-- ---------------------------------------------------------------------------
+-- Task 10b: a legacy-flagged item of another vendor behaves like an unsynced item.
+-- ---------------------------------------------------------------------------
+\set legacy_item 'c2000000-0000-0000-0000-000000000015'
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
+                          shopify_product_id, shopify_variant_id, shopify_inventory_item_id)
+VALUES (:'legacy_item', :'other', 'SHOPTEST-Q5', 'Qty legacy', 10, 10, TRUE, 'lprod', 'lvar', 'inv-legacy');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+DELETE FROM public.shopify_outbox;
+
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 7 WHERE id = %L$$, :'legacy_item'),
+  'client quantity write on a legacy-flagged item of another vendor succeeds');
+SELECT lives_ok(format($$UPDATE public.items SET name = 'Qty legacy renamed', price = 12 WHERE id = %L$$, :'legacy_item'),
+  'client name and price write on a legacy-flagged item succeeds');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'legacy_item'),
+  'P0001', 'Item is not synced with Shopify', 'adjust_synced_item_quantity refuses a legacy-flagged item');
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'legacy_item'::uuid), 7, 'legacy-flagged quantity really changed');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'client edits of a legacy-flagged item queued nothing');
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 6 WHERE id = %L$$, :'legacy_item'),
+  'service role quantity write on a legacy-flagged item succeeds');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'service role write on a legacy-flagged item queued nothing');
+
 SELECT * FROM finish();
 ROLLBACK;

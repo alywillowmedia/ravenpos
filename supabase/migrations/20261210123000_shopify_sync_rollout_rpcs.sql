@@ -351,6 +351,7 @@ BEGIN
     SELECT 1
     FROM public.shopify_sync_snapshots s
     JOIN public.items o ON o.id <> s.item_id AND NOT (o.id = ANY (v_set))
+                       AND o.consignor_id = v_consignor
     WHERE s.batch_id = p_batch_id
       AND s.item_id = ANY (v_set)
       AND (

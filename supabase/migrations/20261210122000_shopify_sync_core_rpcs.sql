@@ -526,8 +526,12 @@ BEGIN
       WHERE c.is_active
       LIMIT 1
     ),
-    'linked', (SELECT COUNT(*) FROM public.items WHERE shopify_inventory_item_id IS NOT NULL),
-    'enabled', (SELECT COUNT(*) FROM public.items WHERE sync_enabled IS TRUE),
+    'linked', (SELECT COUNT(*) FROM public.items
+               WHERE shopify_inventory_item_id IS NOT NULL
+                 AND consignor_id = public.shopify_sync_consignor_id()),
+    'enabled', (SELECT COUNT(*) FROM public.items
+                WHERE sync_enabled IS TRUE
+                  AND consignor_id = public.shopify_sync_consignor_id()),
     'outbox', (
       SELECT jsonb_build_object(
         'pending', COUNT(*) FILTER (WHERE status = 'pending'),

@@ -291,5 +291,121 @@ BEGIN
 END $$;
 SELECT is(current_setting('test.shopify_cron_jobs')::integer, 0, 'cron: no shopify-* jobs where the settings are unset');
 
+-- ---------------------------------------------------------------------------
+-- Task 10b: legacy Shopify state on another vendor's items is inert.
+-- ---------------------------------------------------------------------------
+\set legacy_item 'c2000000-0000-0000-0000-000000000010'
+\set aly_item3 'c2000000-0000-0000-0000-000000000011'
+
+-- The synced-item definition has one home.
+SELECT has_function('public', 'shopify_sync_consignor_id', ARRAY[]::text[], 'shopify_sync_consignor_id exists');
+SELECT is(public.shopify_sync_consignor_id(), :'aly'::uuid, 'shopify_sync_consignor_id returns the Alywillow id');
+SELECT is((SELECT provolatile::text FROM pg_proc WHERE oid = 'public.shopify_sync_consignor_id()'::regprocedure), 'i',
+  'shopify_sync_consignor_id is IMMUTABLE');
+SELECT lives_ok(
+  $$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+    VALUES ('shoptest-fn', 'loc-fn', public.shopify_sync_consignor_id(), FALSE)$$,
+  'the function value satisfies the shopify_config CHECK'
+);
+SELECT is(has_function_privilege('anon', 'public.shopify_sync_consignor_id()', 'EXECUTE'), FALSE, 'anon cannot execute shopify_sync_consignor_id');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'authenticated can execute shopify_sync_consignor_id');
+SELECT is(has_function_privilege('service_role', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'service_role can execute shopify_sync_consignor_id');
+
+-- The unique index covers the sync consignor only.
+SELECT matches(
+  (SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'items_shopify_inventory_item_id_key'),
+  '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8',
+  'the inventory item unique index is restricted to the sync consignor'
+);
+
+-- Legacy shape: another vendor's item flagged by the retired sync (guards bypassed to seed).
+-- An active config is needed for the link checks below; the earlier block left none.
+DELETE FROM public.shopify_config;
+INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+VALUES ('shoptest', 'loc-1', :'aly', TRUE);
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
+                          shopify_product_id, shopify_variant_id, shopify_inventory_item_id)
+VALUES (:'legacy_item', :'other', 'SHOPTEST-L1', 'Legacy flagged', 10, 5, TRUE, 'lprod', 'lvar', 'inv-legacy');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+
+-- An Alywillow item may link the very inventory item id the legacy row holds.
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity)
+VALUES (:'aly_item3', :'aly', 'SHOPTEST-A3', 'Shopify test A3', 10, 1);
+SELECT lives_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-legacy' WHERE id = %L$$, :'aly_item3'),
+  'an Alywillow item can link the same inventory item id as a legacy row of another vendor'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-legacy' WHERE id = %L$$, :'aly_item2'),
+  '23505', NULL,
+  'two Alywillow items still cannot share an inventory item id'
+);
+UPDATE public.items SET shopify_inventory_item_id = NULL WHERE id = :'aly_item3';
+
+-- Ordinary client edits of the legacy row (sync columns unchanged) work.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Legacy renamed', price = 11 WHERE id = %L$$, :'legacy_item'),
+  'link guard / sync fields guard: a name and price edit of a legacy-flagged item succeeds'
+);
+SELECT lives_ok(
+  format($$UPDATE public.items SET quantity = 4 WHERE id = %L$$, :'legacy_item'),
+  'link guard / sync fields guard: a quantity edit of a legacy-flagged item succeeds'
+);
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Legacy again', quantity = 4, sync_enabled = TRUE,
+             shopify_inventory_item_id = 'inv-legacy' WHERE id = %L$$, :'legacy_item'),
+  'a client form that resends unchanged sync columns of a legacy-flagged item succeeds'
+);
+
+-- Status counts exclude the legacy row.
+SELECT is(((public.shopify_sync_status())->>'linked')::int,
+  (SELECT COUNT(*)::int FROM public.items WHERE consignor_id = :'aly' AND shopify_inventory_item_id IS NOT NULL),
+  'shopify_sync_status linked excludes the legacy row');
+SELECT is(((public.shopify_sync_status())->>'enabled')::int,
+  (SELECT COUNT(*)::int FROM public.items WHERE consignor_id = :'aly' AND sync_enabled IS TRUE),
+  'shopify_sync_status enabled excludes the legacy row');
+RESET ROLE;
+
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'legacy_item'::uuid), 0,
+  'client edits of a legacy-flagged item queued nothing');
+SELECT is(public.shopify_linked_item_count(),
+  (SELECT COUNT(*)::int FROM public.items WHERE consignor_id = :'aly' AND sync_enabled IS TRUE AND shopify_inventory_item_id IS NOT NULL),
+  'shopify_linked_item_count excludes the legacy row');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_reconcile_candidates(
+    '[{"inventory_item_id":"inv-legacy","available":99}]'::jsonb) WHERE item_id = :'legacy_item'::uuid), 0,
+  'shopify_reconcile_candidates excludes the legacy row');
+SELECT is(public.apply_shopify_inventory_level('inv-legacy', 99, now(), 'webhook')->>'outcome', 'unknown_item',
+  'apply_shopify_inventory_level reports unknown_item for a legacy row''s inventory id');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'legacy_item'::uuid), 4,
+  'apply_shopify_inventory_level left the legacy row''s quantity alone');
+
+-- Snapshot covers the sync consignor only.
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_snapshots
+           WHERE batch_id = public.snapshot_shopify_sync('[]'::jsonb) AND item_id = :'legacy_item'::uuid), 0,
+  'snapshot_shopify_sync does not include the legacy row');
+
+-- Restore does not treat a legacy row as a conflicting holder of an id.
+UPDATE public.items SET shopify_inventory_item_id = 'inv-restore-x', shopify_variant_id = 'var-restore-x',
+  shopify_product_id = 'prod-restore-x'
+WHERE id = :'aly_item3';
+CREATE TEMP TABLE shoptest_batch AS SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batch_id;
+UPDATE public.items SET shopify_inventory_item_id = NULL, shopify_variant_id = NULL, shopify_product_id = NULL
+WHERE id = :'aly_item3';
+ALTER TABLE public.items DISABLE TRIGGER USER;
+UPDATE public.items SET shopify_inventory_item_id = 'inv-restore-x', shopify_variant_id = 'var-restore-x'
+WHERE id = :'legacy_item';
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SELECT lives_ok(
+  $$SELECT public.restore_shopify_sync_snapshot((SELECT batch_id FROM shoptest_batch), FALSE)$$,
+  'restore is not blocked by a legacy row holding the same ids'
+);
+SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'legacy_item'::uuid), 'inv-restore-x',
+  'restore left the legacy row''s ids as they were');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'legacy_item'::uuid), TRUE, 'legacy flags are untouched');
+
 SELECT * FROM finish();
 ROLLBACK;
