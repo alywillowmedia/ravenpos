@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { raiseAlert } from '../../supabase/functions/_shared/shopifySync/alerts.ts';
-import { runWorker, type WorkerDeps } from '../../supabase/functions/_shared/shopifySync/worker.ts';
+import { makeAlerter, runWorker, type WorkerDeps } from '../../supabase/functions/_shared/shopifySync/worker.ts';
 import type { ShopifyClient } from '../../supabase/functions/_shared/shopifySync/client.ts';
 import {
     ShopifyDefinitiveError,
@@ -292,6 +292,46 @@ describe('runWorker', () => {
         expect(t.callsTo('claim_shopify_outbox')).toEqual([]);
         expect(t.callsTo('set_shopify_sync_paused')[0].args).toEqual({ p_paused: true, p_reason: 'Unexpected Shopify permissions' });
         expect(t.inserts.map((i) => i.row.kind)).toEqual(['scope_check_failed']);
+        expect(t.inserts[0].row.emailed).toBe(false);
+        expect(t.emails).toEqual(['RavenPOS Shopify sync: sync_paused']);
+    });
+
+    it('a pause is emailed every time, even when an email for the cause went out within the hour', async () => {
+        const t = setup({
+            rpc: (fn) => (fn === 'shopify_recent_alert_exists' ? true : undefined),
+            shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra scope'); }) },
+        });
+        await runWorker(t.deps);
+        await runWorker(t.deps);
+        expect(t.emails).toEqual(['RavenPOS Shopify sync: sync_paused', 'RavenPOS Shopify sync: sync_paused']);
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['scope_check_failed', 'scope_check_failed']);
+    });
+
+    it('no pause email when the pause RPC throws', async () => {
+        const t = setup({
+            rpc: (fn) => {
+                if (fn === 'set_shopify_sync_paused') throw new Error('pause failed');
+            },
+            shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra scope'); }) },
+        });
+        await runWorker(t.deps);
+        expect(t.emails).toEqual([]);
+    });
+
+    it('the per-run alerter marks a kind emailed only when an email was attempted, and keeps dedupeInsert', async () => {
+        const deduped = setup({ rpc: (fn) => (fn === 'shopify_recent_alert_exists' ? true : undefined) });
+        const a1 = makeAlerter(deduped.deps);
+        await a1('reconcile_failed', {}, { dedupeInsert: true });
+        await a1('reconcile_failed', {}, { dedupeInsert: true });
+        expect(deduped.inserts).toEqual([]);
+        expect(deduped.emails).toEqual([]);
+
+        const fresh = setup({});
+        const a2 = makeAlerter(fresh.deps);
+        await a2('reconcile_failed', {}, { dedupeInsert: true });
+        await a2('reconcile_failed', {}, { dedupeInsert: true });
+        expect(fresh.inserts.map((i) => i.row.emailed)).toEqual([true, false]);
+        expect(fresh.emails).toHaveLength(1);
     });
 
     it('skips a row claimed more than 90 seconds ago without sending it', async () => {
@@ -522,7 +562,7 @@ describe('raiseAlert', () => {
 
     it('resolves and still inserts when sendEmail rejects', async () => {
         const m = mk({ sendEmail: async () => { throw new Error('resend down'); } });
-        await expect(raiseAlert(m.deps, 'outbox_failed', { a: 1 })).resolves.toBeUndefined();
+        await expect(raiseAlert(m.deps, 'outbox_failed', { a: 1 })).resolves.toEqual({ inserted: true, emailAttempted: true });
         expect(m.inserts).toEqual([{ kind: 'outbox_failed', detail: { a: 1 }, emailed: true }]);
     });
 

@@ -225,6 +225,9 @@ DELETE FROM public.shopify_sync_alerts WHERE kind IN ('sync_paused', 'outbox_fai
   'webhook_recreated', 'scope_check_failed', 'variant_missing', 'reconcile_failed')
   AND detail = '{}'::jsonb;
 
+-- Index behind the recent-delivery check in apply_shopify_inventory_level.
+SELECT has_index('public', 'shopify_outbox', 'shopify_outbox_recent_sent_idx', 'recent-delivery index exists');
+
 -- The cron scheduling function: owner only, and a no-op (not an error) where nothing is configured.
 SELECT has_function('public', 'shopify_sync_schedule_jobs', ARRAY[]::text[], 'schedule function exists');
 SELECT is(has_function_privilege('anon', 'public.shopify_sync_schedule_jobs()', 'EXECUTE'), FALSE, 'anon cannot run the scheduler');

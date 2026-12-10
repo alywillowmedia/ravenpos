@@ -27,7 +27,7 @@ export async function raiseAlert(
     kind: string,
     detail: Record<string, unknown>,
     opts?: { skipEmail?: boolean; dedupeInsert?: boolean },
-): Promise<void> {
+): Promise<{ inserted: boolean; emailAttempted: boolean }> {
     let recent = false;
     if (!opts?.skipEmail) {
         try {
@@ -37,7 +37,7 @@ export async function raiseAlert(
             console.error('shopify alert dedupe check failed:', e instanceof Error ? e.message : 'unknown error');
         }
     }
-    if (recent && opts?.dedupeInsert) return;
+    if (recent && opts?.dedupeInsert) return { inserted: false, emailAttempted: false };
 
     const willEmail = !recent && !opts?.skipEmail;
 
@@ -53,4 +53,5 @@ export async function raiseAlert(
     if (willEmail) await emailAlert(deps, kind, detail);
 
     if (insertFailed) throw insertError;
+    return { inserted: true, emailAttempted: willEmail };
 }

@@ -13,3 +13,8 @@ ALTER TABLE public.shopify_sync_alerts
 
 ALTER TABLE public.shopify_sync_alerts
   ADD COLUMN IF NOT EXISTS emailed boolean NOT NULL DEFAULT false;
+
+-- Supports the recent-delivery check in apply_shopify_inventory_level (reconcile source).
+CREATE INDEX IF NOT EXISTS shopify_outbox_recent_sent_idx
+  ON public.shopify_outbox (shopify_inventory_item_id, sent_at)
+  WHERE status = 'sent';

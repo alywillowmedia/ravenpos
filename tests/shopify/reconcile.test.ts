@@ -438,7 +438,22 @@ describe('breaker notification', () => {
         const t = setup({ cands: many(3), shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra'); }) } });
         await run(t, 'scheduled');
         expect(t.inserts).toHaveLength(1);
-        expect(t.emails).toEqual(['RavenPOS Shopify sync: scope_check_failed']);
+        expect(t.inserts[0].row).toMatchObject({ kind: 'scope_check_failed', emailed: false });
+        expect(t.emails).toEqual(['RavenPOS Shopify sync: sync_paused']);
+    });
+});
+
+describe('webhook_recreated is a discrete event', () => {
+    it('two re-creations within the hour record two rows but email once', async () => {
+        let t: ReturnType<typeof setup>;
+        t = setup({
+            shopify: { listWebhookSubscriptions: vi.fn(async () => []) },
+            rpc: (fn) => (fn === 'shopify_recent_alert_exists' ? t.inserts.some((i) => i.row.emailed === true) : undefined),
+        });
+        await ensureInventoryWebhook(t.deps);
+        await ensureInventoryWebhook(t.deps);
+        expect(t.inserts.map((i) => i.row.kind)).toEqual(['webhook_recreated', 'webhook_recreated']);
+        expect(t.emails).toHaveLength(1);
     });
 });
 

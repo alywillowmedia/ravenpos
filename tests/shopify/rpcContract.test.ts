@@ -75,7 +75,7 @@ function checkRpcCalls(source: string, fns: Map<string, Param[]>, label: string)
             problems.push(`${where}: no such function in the 20261210 migrations`);
             continue;
         }
-        let keys: string[] = [];
+        const keys: string[] = [];
         if (m[3] === ',') {
             let i = re.lastIndex;
             while (/\s/.test(source[i])) i++;

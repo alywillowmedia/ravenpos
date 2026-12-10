@@ -136,7 +136,8 @@ export async function ensureInventoryWebhook(
             // The subscription exists; the next run finds it and repairs the stored id.
             await fail('saving the webhook subscription id', e);
         }
-        await alert('webhook_recreated', { webhookId: id, callbackUrl: deps.webhookCallbackUrl }, REPEATING);
+        // A discrete event: always recorded; only the email is limited by the hourly dedupe.
+        await alert('webhook_recreated', { webhookId: id, callbackUrl: deps.webhookCallbackUrl });
     } catch (e) {
         await fail(stage, e);
     }

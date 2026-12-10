@@ -1,4 +1,4 @@
-import { raiseAlert, type AlertDeps } from './alerts.ts';
+import { emailAlert, raiseAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import {
     ShopifyDefinitiveError,
@@ -60,17 +60,23 @@ export function logError(what: string, e: unknown): void {
     console.error(`shopify worker: ${what}:`, errorMessage(e));
 }
 
-export type Alerter = (kind: string, detail: Record<string, unknown>, opts?: { dedupeInsert?: boolean }) => Promise<void>;
+export type Alerter = (
+    kind: string,
+    detail: Record<string, unknown>,
+    opts?: { dedupeInsert?: boolean; skipEmail?: boolean },
+) => Promise<void>;
 
 /** One email per alert kind per run; later alerts of that kind are still recorded. Never throws. */
 export function makeAlerter(deps: WorkerDeps): Alerter {
     const emailed = new Set<string>();
     return async (kind, detail, opts) => {
-        const skipEmail = emailed.has(kind);
-        emailed.add(kind);
+        const skipEmail = opts?.skipEmail === true || emailed.has(kind);
         try {
-            await raiseAlert(deps.alerts, kind, detail, { skipEmail, dedupeInsert: opts?.dedupeInsert });
+            const r = await raiseAlert(deps.alerts, kind, detail, { skipEmail, dedupeInsert: opts?.dedupeInsert });
+            // Only an attempted email counts; a deduped first alert must not silence the next one.
+            if (r.emailAttempted) emailed.add(kind);
         } catch (e) {
+            if (!skipEmail) emailed.add(kind);
             logError(`could not raise ${kind} alert`, e);
         }
     };
@@ -87,9 +93,13 @@ export async function checkScopesOrPause(deps: WorkerDeps, alert: Alerter): Prom
         return true;
     } catch (e) {
         if (!(e instanceof ShopifyScopeError)) throw e;
-        await alert('scope_check_failed', { message: describeError(e) });
+        const cause = describeError(e);
+        // The row records the cause; the email belongs to the pause, so it never depends on the hourly dedupe.
+        await alert('scope_check_failed', { message: cause }, { skipEmail: true });
+        const reason = 'Unexpected Shopify permissions';
         try {
-            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: 'Unexpected Shopify permissions' });
+            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: reason });
+            await emailAlert(deps.alerts, 'sync_paused', { reason, cause });
         } catch (pauseErr) {
             logError('could not pause sync', pauseErr);
         }

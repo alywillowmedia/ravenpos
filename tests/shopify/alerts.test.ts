@@ -66,6 +66,15 @@ describe('raiseAlert emailed flag', () => {
     });
 });
 
+describe('raiseAlert result', () => {
+    it('reports inserted and emailAttempted', async () => {
+        expect(await raiseAlert(make().deps, 'variant_missing', {})).toEqual({ inserted: true, emailAttempted: true });
+        expect(await raiseAlert(make({ recent: true }).deps, 'variant_missing', {})).toEqual({ inserted: true, emailAttempted: false });
+        expect(await raiseAlert(make({ recent: true }).deps, 'variant_missing', {}, { dedupeInsert: true })).toEqual({ inserted: false, emailAttempted: false });
+        expect(await raiseAlert(make().deps, 'variant_missing', {}, { skipEmail: true })).toEqual({ inserted: true, emailAttempted: false });
+    });
+});
+
 describe('emailAlert', () => {
     it('only sends: no insert, no dedupe lookup', async () => {
         const m = make();
