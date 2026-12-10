@@ -385,6 +385,12 @@ describe('webhook check', () => {
         expect(t.shopify.createInventoryWebhook).toHaveBeenCalledTimes(1);
     });
 
+    it('with force it creates the subscription even when no item is sync-enabled yet (the admin enabling the first items)', async () => {
+        const t = setup({ cands: [], enabledItem: false, shopify: { listWebhookSubscriptions: vi.fn(async () => []) } });
+        expect(await ensureInventoryWebhook(t.deps, { force: true })).toEqual({ recreated: true });
+        expect(t.shopify.createInventoryWebhook).toHaveBeenCalledTimes(1);
+    });
+
     it('is skipped entirely when no item is sync-enabled', async () => {
         const t = setup({ cands: [], enabledItem: false });
         await run(t, 'scheduled');

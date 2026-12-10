@@ -1,5 +1,8 @@
 export const SHOPIFY_API_VERSION = '2026-10';
 
+/** The one consignor (Alywillow) this sync may ever touch; mirrors the CHECK on shopify_config. */
+export const ALYWILLOW_CONSIGNOR_ID = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
+
 export const ALLOWED_SCOPES = ['read_products', 'read_inventory', 'write_inventory', 'read_locations'] as const;
 
 export const ALLOWED_OPERATIONS = [
@@ -72,6 +75,27 @@ export class ShopifyIdempotencyError extends Error {
 
 export type AllowedOperation = (typeof ALLOWED_OPERATIONS)[number];
 
+export type SyncConfig = {
+    storeName: string;
+    locationId: string;
+    consignorId: string;
+    syncPaused: boolean;
+    webhookSubscriptionId: string | null;
+};
+
+/** Filters for SyncDb.select; every present entry must hold (AND). Values are passed as query parameters. */
+export type SelectQuery = {
+    eq?: Record<string, unknown>;
+    /** column IN (values) */
+    in?: Record<string, unknown[]>;
+    /** column >= value */
+    gte?: Record<string, string>;
+    /** column < value */
+    lt?: Record<string, string>;
+    /** Ascending order column; defaults to `id`. Needed for stable paging. */
+    order?: string;
+};
+
 /** Database access injected into the worker and alert modules (service role in production). */
 export type SyncDb = {
     rpc<T>(fn: string, args?: Record<string, unknown>): Promise<T>;
@@ -80,21 +104,20 @@ export type SyncDb = {
     update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void>;
     /** Returns the first row matching every `match` column, or null. */
     selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null>;
-    getConfig(): Promise<{
-        storeName: string;
-        locationId: string;
-        consignorId: string;
-        syncPaused: boolean;
-        webhookSubscriptionId: string | null;
-    } | null>;
+    /** Returns every row matching the query (paged internally), ordered by `query.order` (default `id`). */
+    select<T>(table: string, query: SelectQuery, columns: string): Promise<T[]>;
+    getConfig(): Promise<SyncConfig | null>;
 };
 
 /** Error from a database call; `code` is the Postgres SQLSTATE when known (e.g. SHV01 = outbox row voided). */
 export class SyncDbError extends Error {
     readonly code?: string;
-    constructor(message: string, code?: string) {
+    /** The database's own message, without the "<call> failed:" prefix (for P0001 errors written for the admin). */
+    readonly detail?: string;
+    constructor(message: string, code?: string, detail?: string) {
         super(message);
         this.code = code;
+        this.detail = detail;
     }
 }
 

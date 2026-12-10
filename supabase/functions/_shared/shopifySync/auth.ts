@@ -20,3 +20,8 @@ export function secretMatches(provided: string, expected: string | null | undefi
     for (let i = 0; i < len; i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
     return diff === 0;
 }
+
+/** The admin-only endpoint accepts an admin user's JWT and nothing else: the cron secret, or no match, is refused. */
+export function isAdminCaller(kind: 'cron' | 'admin' | null): kind is 'admin' {
+    return kind === 'admin';
+}

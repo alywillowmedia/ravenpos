@@ -1,0 +1,599 @@
+// The admin actions behind the setup / rollout screen: connect, preview links, snapshot, link,
+// enable, pause, resume, repair, roll back. Plain TypeScript: the database, Shopify and the clock are injected.
+// Every item read or write is limited to the configured (Alywillow) consignor.
+
+import { emailAlert, type AlertDeps } from './alerts.ts';
+import type { ShopifyClient } from './client.ts';
+import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
+import { ensureInventoryWebhook, runReconcile, type ReconcileDeps } from './reconcile.ts';
+import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, SyncDbError, type SyncConfig, type SyncDb } from './types.ts';
+
+/** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
+export class AdminActionError extends Error {
+    readonly status: number;
+    constructor(message: string, status = 400) {
+        super(message);
+        this.status = status;
+    }
+}
+
+export type AdminDeps = {
+    /** Service-role database. */
+    db: SyncDb;
+    /** Database acting as the calling admin (their JWT): for RPCs that check is_admin(), i.e. shopify_sync_status. */
+    userDb: Pick<SyncDb, 'rpc'>;
+    /** A Shopify client for the named store, credentials from the function environment. */
+    createShopify: (storeName: string) => ShopifyClient;
+    /** ReconcileDeps for a config that was read once (same factory as the reconcile entry point). */
+    reconcileDeps: (config: SyncConfig) => ReconcileDeps;
+    alerts: AlertDeps;
+    now: () => number;
+};
+
+export const MAX_BODY_BYTES = 256 * 1024;
+export const ADMIN_ACTIONS = [
+    'locations',
+    'save_config',
+    'link_preview',
+    'snapshot',
+    'link',
+    'enable_items',
+    'pause',
+    'resume_preview',
+    'resume_confirm',
+    'retry_outbox',
+    'resolve_outbox',
+    'void_outbox',
+    'status',
+    'reversal_preview',
+    'reversal_confirm',
+    'restore',
+] as const;
+export type AdminAction = (typeof ADMIN_ACTIONS)[number];
+
+export const ENABLE_BUDGET_MS = 100_000;
+const MAX_IDS = 600;
+const MAX_SPAN_MS = 31 * 24 * 60 * 60 * 1000;
+const MAX_REVERSAL_ROWS = 500;
+const CHUNK = 100;
+const RESOLUTIONS = ['delivered', 'resend'] as const;
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STORE_NAME = /^[a-z0-9][a-z0-9-]{0,59}$/;
+const LOCATION = /^(?:gid:\/\/shopify\/Location\/)?(\d{1,20})$/;
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+// ---------------------------------------------------------------------------
+// Request body
+// ---------------------------------------------------------------------------
+
+/** Reads a request body as text, stopping as soon as it exceeds `maxBytes`. Returns null when it is too large. */
+export async function readBodyLimited(
+    body: ReadableStream<Uint8Array> | null,
+    maxBytes: number = MAX_BODY_BYTES,
+): Promise<string | null> {
+    if (!body) return '';
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return null;
+        }
+        chunks.push(value);
+    }
+    const all = new Uint8Array(total);
+    let at = 0;
+    for (const c of chunks) {
+        all.set(c, at);
+        at += c.byteLength;
+    }
+    return new TextDecoder().decode(all);
+}
+
+/** Parses the JSON body into `{ action, params }`; throws AdminActionError(400). */
+export function parseAdminBody(text: string): { action: string; params: Record<string, unknown> } {
+    let body: unknown;
+    try {
+        body = JSON.parse(text);
+    } catch {
+        throw new AdminActionError('Invalid JSON body');
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new AdminActionError('Body must be a JSON object');
+    const { action, ...params } = body as Record<string, unknown>;
+    if (typeof action !== 'string') throw new AdminActionError('Unknown action');
+    return { action, params };
+}
+
+// ---------------------------------------------------------------------------
+// Validation (runs before any database or Shopify call)
+// ---------------------------------------------------------------------------
+
+function fail(message: string): never {
+    throw new AdminActionError(message);
+}
+
+function uuid(params: Record<string, unknown>, key: string): string {
+    const v = params[key];
+    if (typeof v !== 'string' || !UUID.test(v)) fail(`${key} must be a UUID`);
+    return v.toLowerCase();
+}
+
+function uuidList(params: Record<string, unknown>, key: string): string[] {
+    const v = params[key];
+    if (!Array.isArray(v) || v.length < 1 || v.length > MAX_IDS) fail(`${key} must list 1 to ${MAX_IDS} ids`);
+    const out = v.map((x) => {
+        if (typeof x !== 'string' || !UUID.test(x)) fail(`${key} must contain only UUIDs`);
+        return x.toLowerCase();
+    });
+    if (new Set(out).size !== out.length) fail(`${key} must not contain duplicates`);
+    return out;
+}
+
+function reasonText(params: Record<string, unknown>): string {
+    const v = params.reason;
+    if (typeof v !== 'string') fail('reason is required');
+    const t = v.trim();
+    if (t.length < 1 || t.length > 200) fail('reason must be 1 to 200 characters');
+    return t;
+}
+
+function storeNameOf(params: Record<string, unknown>): string {
+    const v = params.storeName;
+    if (typeof v !== 'string' || !STORE_NAME.test(v)) fail('storeName must be lower-case letters, digits and hyphens');
+    return v;
+}
+
+/** A Shopify location id as digits (the form shopify_config stores); a location gid is accepted and reduced to its digits. */
+function locationIdOf(params: Record<string, unknown>): string {
+    const v = params.locationId;
+    const m = typeof v === 'string' ? LOCATION.exec(v) : null;
+    if (!m) fail('locationId must be a Shopify location id');
+    return m[1];
+}
+
+function isoDateTime(params: Record<string, unknown>, key: string): { text: string; ms: number } {
+    const v = params[key];
+    if (typeof v !== 'string' || !ISO_DATE_TIME.test(v)) fail(`${key} must be an ISO date-time`);
+    const ms = Date.parse(v);
+    if (Number.isNaN(ms)) fail(`${key} must be an ISO date-time`);
+    return { text: new Date(ms).toISOString(), ms };
+}
+
+type Parsed =
+    | { action: 'locations'; storeName: string }
+    | { action: 'save_config'; storeName: string; locationId: string; locationName: string }
+    | { action: 'link_preview' | 'snapshot' | 'resume_preview' | 'resume_confirm' | 'status' }
+    | { action: 'link'; batchId: string; previewHash: string }
+    | { action: 'enable_items'; itemIds: string[] }
+    | { action: 'pause'; reason: string }
+    | { action: 'retry_outbox'; id: string }
+    | { action: 'resolve_outbox'; id: string; resolution: (typeof RESOLUTIONS)[number] }
+    | { action: 'void_outbox'; id: string; reason: string }
+    | { action: 'reversal_preview'; from: string; to: string; itemId: string | null }
+    | { action: 'reversal_confirm'; ids: string[] }
+    | { action: 'restore'; batchId: string; voidPending: boolean };
+
+/** Validates the action and its params; throws AdminActionError(400) without touching the database or Shopify. */
+export function validateAdminRequest(action: unknown, params: Record<string, unknown>): Parsed {
+    if (typeof action !== 'string' || !(ADMIN_ACTIONS as readonly string[]).includes(action)) fail('Unknown action');
+    switch (action as AdminAction) {
+        case 'locations':
+            return { action: 'locations', storeName: storeNameOf(params) };
+        case 'save_config': {
+            const name = params.locationName;
+            if (typeof name !== 'string' || name.trim().length < 1 || name.trim().length > 200) {
+                fail('locationName must be 1 to 200 characters');
+            }
+            return { action: 'save_config', storeName: storeNameOf(params), locationId: locationIdOf(params), locationName: name.trim() };
+        }
+        case 'link_preview':
+        case 'snapshot':
+        case 'resume_preview':
+        case 'resume_confirm':
+        case 'status':
+            return { action: action as 'link_preview' };
+        case 'link': {
+            const hash = params.previewHash;
+            if (typeof hash !== 'string' || !SHA256_HEX.test(hash)) fail('previewHash must be a SHA-256 hex string');
+            return { action: 'link', batchId: uuid(params, 'batchId'), previewHash: hash };
+        }
+        case 'enable_items':
+            return { action: 'enable_items', itemIds: uuidList(params, 'itemIds') };
+        case 'pause':
+            return { action: 'pause', reason: reasonText(params) };
+        case 'retry_outbox':
+            return { action: 'retry_outbox', id: uuid(params, 'id') };
+        case 'resolve_outbox': {
+            const r = params.resolution;
+            if (typeof r !== 'string' || !(RESOLUTIONS as readonly string[]).includes(r)) fail('resolution must be delivered or resend');
+            return { action: 'resolve_outbox', id: uuid(params, 'id'), resolution: r as (typeof RESOLUTIONS)[number] };
+        }
+        case 'void_outbox':
+            return { action: 'void_outbox', id: uuid(params, 'id'), reason: reasonText(params) };
+        case 'reversal_preview': {
+            const from = isoDateTime(params, 'from');
+            const to = isoDateTime(params, 'to');
+            if (from.ms >= to.ms) fail('from must be before to');
+            if (to.ms - from.ms > MAX_SPAN_MS) fail('The range may span at most 31 days');
+            const itemId = params.itemId === undefined || params.itemId === null ? null : uuid(params, 'itemId');
+            return { action: 'reversal_preview', from: from.text, to: to.text, itemId };
+        }
+        case 'reversal_confirm':
+            return { action: 'reversal_confirm', ids: uuidList(params, 'ids') };
+        case 'restore': {
+            if (typeof params.voidPending !== 'boolean') fail('voidPending must be true or false');
+            return { action: 'restore', batchId: uuid(params, 'batchId'), voidPending: params.voidPending };
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function chunks<T>(list: T[], size = CHUNK): T[][] {
+    const out: T[][] = [];
+    for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+    return out;
+}
+
+async function requireConfig(deps: AdminDeps): Promise<SyncConfig> {
+    const config = await deps.db.getConfig();
+    if (!config) fail('Shopify is not configured yet');
+    return config;
+}
+
+/** SHA-256 hex of the sorted `itemId:inventoryItemId` pairs of the matched set (Web Crypto: Deno and Node). */
+export async function previewHashOf(matched: LinkPreview['matched']): Promise<string> {
+    const lines = matched.map((m) => `${m.item.id}:${m.variant.inventoryItemId}`).sort();
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(lines.join('\n')));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+type ItemRow = { id: string; sku: string | null; name: string | null; quantity: number | null };
+
+async function buildPreview(deps: AdminDeps, config: SyncConfig, shopify: ShopifyClient): Promise<LinkPreview> {
+    const rows = await deps.db.select<ItemRow>('items', { eq: { consignor_id: config.consignorId } }, 'id, sku, name, quantity');
+    const items: RavenItem[] = rows.map((r) => ({ id: r.id, sku: r.sku ?? '', name: r.name ?? '', quantity: Number(r.quantity ?? 0) }));
+    const variants = await shopify.listVariants(config.locationId);
+    return buildLinkPreview(items, variants);
+}
+
+/** A database message written for the admin (RAISE EXCEPTION, SQLSTATE P0001) becomes a 400 with that message. */
+function isAdminMessage(e: unknown): e is SyncDbError {
+    return e instanceof SyncDbError && e.code === 'P0001';
+}
+
+function dbMessage(e: SyncDbError): string {
+    return e.detail ?? e.message;
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+export async function handleAdminAction(deps: AdminDeps, action: string, params: Record<string, unknown>): Promise<unknown> {
+    const req = validateAdminRequest(action, params);
+    try {
+        return await dispatch(deps, req);
+    } catch (e) {
+        if (isAdminMessage(e)) throw new AdminActionError(dbMessage(e), 400);
+        throw e;
+    }
+}
+
+async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
+    switch (req.action) {
+        case 'locations':
+            return locations(deps, req.storeName);
+        case 'save_config':
+            return saveConfig(deps, req);
+        case 'link_preview': {
+            const config = await requireConfig(deps);
+            const preview = await buildPreview(deps, config, deps.createShopify(config.storeName));
+            return { preview, csv: linkPreviewCsv(preview), previewHash: await previewHashOf(preview.matched) };
+        }
+        case 'snapshot':
+            return snapshot(deps);
+        case 'link':
+            return link(deps, req);
+        case 'enable_items':
+            return enableItems(deps, req.itemIds);
+        case 'pause': {
+            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: req.reason });
+            // The SQL function wrote the alert row; only the email is ours.
+            await emailAlert(deps.alerts, 'sync_paused', { reason: req.reason });
+            return { paused: true };
+        }
+        case 'resume_preview':
+            return runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'preview');
+        case 'resume_confirm':
+            return runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'confirmed');
+        case 'retry_outbox':
+            await deps.db.rpc('retry_shopify_outbox', { p_id: req.id });
+            return { retried: true };
+        case 'resolve_outbox':
+            await deps.db.rpc('resolve_shopify_outbox', { p_id: req.id, p_resolution: req.resolution });
+            return { resolved: true };
+        case 'void_outbox':
+            // void_shopify_outbox takes no reason; the reason is validated so the screen cannot skip it.
+            await deps.db.rpc('void_shopify_outbox', { p_id: req.id });
+            return { voided: true };
+        case 'status': {
+            const status = await deps.userDb.rpc<unknown>('shopify_sync_status');
+            if (status === null || status === undefined) throw new Error('shopify_sync_status returned nothing');
+            return status;
+        }
+        case 'reversal_preview':
+            return reversalPreview(deps, req);
+        case 'reversal_confirm':
+            return reversalConfirm(deps, req.ids);
+        case 'restore': {
+            const result = await deps.db.rpc<unknown>('restore_shopify_sync_snapshot', {
+                p_batch_id: req.batchId,
+                p_void_pending: req.voidPending,
+            });
+            // Restore pauses the sync and writes the alert row in SQL; only the email is ours.
+            await emailAlert(deps.alerts, 'sync_paused', { reason: 'Snapshot restored', batchId: req.batchId });
+            return result;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+// ---------------------------------------------------------------------------
+
+async function locations(deps: AdminDeps, storeName: string) {
+    const shopify = deps.createShopify(storeName);
+    try {
+        await shopify.assertScopes();
+    } catch (e) {
+        if (e instanceof ShopifyScopeError) return { scopesOk: false, locations: [] };
+        throw e;
+    }
+    return { scopesOk: true, locations: await shopify.listLocations() };
+}
+
+async function saveConfig(deps: AdminDeps, req: { storeName: string; locationId: string; locationName: string }) {
+    const existing = await deps.db.getConfig();
+    const unchanged = existing !== null && existing.storeName === req.storeName && existing.locationId === req.locationId;
+    if (!unchanged) {
+        const enabled = await deps.db.selectOne<{ id: string }>(
+            'items',
+            { consignor_id: ALYWILLOW_CONSIGNOR_ID, sync_enabled: true },
+            'id',
+        );
+        if (enabled) fail('Pause and roll back item sync before changing the store or location');
+    }
+
+    // The consignor is always the constant, never a param; the sync is always left paused.
+    if (existing) {
+        // Update in place: one active row (unique index on is_active) and no window without a config.
+        const values: Record<string, unknown> = {
+            store_name: req.storeName,
+            location_id: req.locationId,
+            location_name: req.locationName,
+            consignor_id: ALYWILLOW_CONSIGNOR_ID,
+            sync_paused: true,
+        };
+        if (!existing.syncPaused) {
+            values.paused_reason = 'Configuration saved';
+            values.paused_at = new Date(deps.now()).toISOString();
+        }
+        // A subscription belongs to the store it was made in.
+        if (!unchanged) values.webhook_subscription_id = null;
+        await deps.db.update('shopify_config', { is_active: true }, values);
+    } else {
+        await deps.db.insert('shopify_config', {
+            store_name: req.storeName,
+            location_id: req.locationId,
+            location_name: req.locationName,
+            consignor_id: ALYWILLOW_CONSIGNOR_ID,
+            is_active: true,
+            sync_paused: true,
+            paused_reason: 'Configuration saved',
+            paused_at: new Date(deps.now()).toISOString(),
+        });
+    }
+    return { saved: true, storeName: req.storeName, locationId: req.locationId, locationName: req.locationName, syncPaused: true };
+}
+
+async function snapshot(deps: AdminDeps) {
+    const config = await requireConfig(deps);
+    // Works before anything is linked: the levels come from the barcode/SKU matches.
+    const preview = await buildPreview(deps, config, deps.createShopify(config.storeName));
+    const levels = preview.matched.map((m) => ({ item_id: m.item.id, available: m.variant.available }));
+    const batchId = await deps.db.rpc<string>('snapshot_shopify_sync', { p_levels: levels });
+    const rows = await deps.db.select<{ item_id: string }>('shopify_sync_snapshots', { eq: { batch_id: batchId } }, 'item_id');
+    return { batchId, items: rows.length, levelsRecorded: levels.length };
+}
+
+async function link(deps: AdminDeps, req: { batchId: string; previewHash: string }) {
+    const config = await requireConfig(deps);
+    const batch = await deps.db.selectOne<{ batch_id: string }>('shopify_sync_snapshots', { batch_id: req.batchId }, 'batch_id');
+    if (!batch) fail('Snapshot batch not found');
+
+    const preview = await buildPreview(deps, config, deps.createShopify(config.storeName));
+    if ((await previewHashOf(preview.matched)) !== req.previewHash) fail('Preview is out of date');
+    if (preview.matched.length === 0) fail('Nothing to link');
+
+    const linked = await deps.db.rpc<number>('link_shopify_items', {
+        p_batch_id: req.batchId,
+        p_links: preview.matched.map((m) => ({
+            item_id: m.item.id,
+            shopify_product_id: m.variant.productId,
+            shopify_variant_id: m.variant.variantId,
+            shopify_inventory_item_id: m.variant.inventoryItemId,
+        })),
+    });
+    return { linked };
+}
+
+type Skip = { itemId: string; reason: string };
+
+async function enableItems(deps: AdminDeps, itemIds: string[]) {
+    const config = await requireConfig(deps);
+    const reconcileDeps = deps.reconcileDeps(config);
+
+    // Without a webhook, Shopify-side changes would go unseen until the next reconcile: do not enable anything.
+    let webhookFailed = false;
+    await ensureInventoryWebhook(reconcileDeps, { force: true, onError: () => { webhookFailed = true; } });
+    if (webhookFailed) {
+        throw new AdminActionError('Could not set up the Shopify webhook, so nothing was enabled. Check the alerts and try again.', 502);
+    }
+
+    type Row = { id: string; shopify_inventory_item_id: string | null; sync_enabled: boolean | null };
+    const found = new Map<string, Row>();
+    for (const ids of chunks(itemIds)) {
+        const rows = await deps.db.select<Row>(
+            'items',
+            { eq: { consignor_id: config.consignorId }, in: { id: ids } },
+            'id, shopify_inventory_item_id, sync_enabled',
+        );
+        for (const r of rows) found.set(r.id, r);
+    }
+
+    const skipped: Skip[] = [];
+    const ready: Row[] = [];
+    for (const id of itemIds) {
+        const row = found.get(id);
+        if (!row) skipped.push({ itemId: id, reason: 'wrong_vendor' });
+        else if (!row.shopify_inventory_item_id) skipped.push({ itemId: id, reason: 'not_linked' });
+        else if (row.sync_enabled === true) skipped.push({ itemId: id, reason: 'already_enabled' });
+        else ready.push(row);
+    }
+
+    const enabled: string[] = [];
+    if (ready.length > 0) {
+        // One Shopify read for the whole batch.
+        const variants = await reconcileDeps.shopify.listVariants(config.locationId);
+        const byInventoryItem = new Map(variants.map((v) => [v.inventoryItemId, v]));
+        const started = deps.now();
+        let outOfTime = false;
+        for (const row of ready) {
+            if (!outOfTime && deps.now() - started >= ENABLE_BUDGET_MS) outOfTime = true;
+            if (outOfTime) {
+                skipped.push({ itemId: row.id, reason: 'not_attempted' });
+                continue;
+            }
+            const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
+            if (!v) {
+                skipped.push({ itemId: row.id, reason: 'missing_in_shopify' });
+                continue;
+            }
+            if (!v.tracked || v.available === null || v.levelUpdatedAt === null) {
+                skipped.push({ itemId: row.id, reason: 'untracked' });
+                continue;
+            }
+            try {
+                const res = await deps.db.rpc<{ outcome?: string; sync_enabled?: boolean } | null>('enable_shopify_item_sync', {
+                    p_item_id: row.id,
+                    p_available: v.available,
+                    p_shopify_updated_at: v.levelUpdatedAt,
+                });
+                if (res?.sync_enabled === true) enabled.push(row.id);
+                else skipped.push({ itemId: row.id, reason: res?.outcome ?? 'not_enabled' });
+            } catch (e) {
+                if (!isAdminMessage(e)) throw e;
+                skipped.push({ itemId: row.id, reason: dbMessage(e) });
+            }
+        }
+    }
+    return { enabled, skipped };
+}
+
+type SentRow = { id: string; item_id: string | null; delta: number; sent_at: string; reason: string | null };
+
+async function reversalPreview(deps: AdminDeps, req: { from: string; to: string; itemId: string | null }) {
+    const config = await requireConfig(deps);
+    const items = await deps.db.select<{ id: string; sku: string | null; name: string | null }>(
+        'items',
+        { eq: req.itemId ? { consignor_id: config.consignorId, id: req.itemId } : { consignor_id: config.consignorId } },
+        'id, sku, name',
+    );
+    const itemById = new Map(items.map((i) => [i.id, i]));
+
+    const sent: SentRow[] = [];
+    for (const ids of chunks(items.map((i) => i.id))) {
+        sent.push(
+            ...(await deps.db.select<SentRow>(
+                'shopify_outbox',
+                { eq: { status: 'sent' }, in: { item_id: ids }, gte: { sent_at: req.from }, lt: { sent_at: req.to } },
+                'id, item_id, delta, sent_at, reason',
+            )),
+        );
+    }
+    sent.sort((a, b) => (a.sent_at < b.sent_at ? -1 : a.sent_at > b.sent_at ? 1 : a.id < b.id ? -1 : 1));
+
+    // A row counts as reversed when a non-voided row points at it: the rule queue_shopify_reversal uses.
+    const rows: { id: string; itemId: string; sku: string; name: string; delta: number; sentAt: string; reason: string | null }[] = [];
+    let truncated = false;
+    for (const block of chunks(sent)) {
+        const reversals = await deps.db.select<{ reverses_outbox_id: string; status: string }>(
+            'shopify_outbox',
+            { in: { reverses_outbox_id: block.map((r) => r.id) } },
+            'id, reverses_outbox_id, status',
+        );
+        const reversed = new Set(reversals.filter((r) => r.status !== 'voided').map((r) => r.reverses_outbox_id));
+        for (const r of block) {
+            if (reversed.has(r.id) || r.item_id === null) continue;
+            if (rows.length === MAX_REVERSAL_ROWS) {
+                truncated = true;
+                break;
+            }
+            const item = itemById.get(r.item_id);
+            rows.push({ id: r.id, itemId: r.item_id, sku: item?.sku ?? '', name: item?.name ?? '', delta: r.delta, sentAt: r.sent_at, reason: r.reason });
+        }
+        if (truncated) break;
+    }
+    return { rows, truncated };
+}
+
+async function reversalConfirm(deps: AdminDeps, ids: string[]) {
+    const config = await requireConfig(deps);
+    const failed: { id: string; reason: string }[] = [];
+    let queued = 0;
+
+    // Only changes of the configured vendor's items may be reversed.
+    const rows = new Map<string, string | null>();
+    for (const block of chunks(ids)) {
+        for (const r of await deps.db.select<{ id: string; item_id: string | null }>('shopify_outbox', { in: { id: block } }, 'id, item_id')) {
+            rows.set(r.id, r.item_id);
+        }
+    }
+    const owned = new Set<string>();
+    const itemIds = [...new Set([...rows.values()].filter((v): v is string => v !== null))];
+    for (const block of chunks(itemIds)) {
+        for (const i of await deps.db.select<{ id: string }>('items', { eq: { consignor_id: config.consignorId }, in: { id: block } }, 'id')) {
+            owned.add(i.id);
+        }
+    }
+
+    for (const id of ids) {
+        const itemId = rows.get(id);
+        if (itemId === undefined) {
+            failed.push({ id, reason: 'Change not found' });
+            continue;
+        }
+        if (itemId === null || !owned.has(itemId)) {
+            failed.push({ id, reason: 'Not a change of the configured vendor' });
+            continue;
+        }
+        try {
+            const n = await deps.db.rpc<number>('queue_shopify_reversal', { p_outbox_ids: [id] });
+            if (n > 0) queued += n;
+            else failed.push({ id, reason: 'Not sent, or already reversed' });
+        } catch (e) {
+            if (!isAdminMessage(e)) throw e;
+            failed.push({ id, reason: dbMessage(e) });
+        }
+    }
+    return { queued, failed };
+}

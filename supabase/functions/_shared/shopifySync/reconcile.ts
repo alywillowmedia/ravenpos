@@ -83,12 +83,12 @@ const trimSlash = (u: string) => u.trim().replace(/\/+$/, '');
 /**
  * Makes sure Shopify has an INVENTORY_LEVELS_UPDATE subscription for our callback URL (matched by
  * topic and exact URL, ignoring a trailing slash) and that its id is the one stored on the config.
- * Creates at most one subscription. Does nothing when no item is sync-enabled. Never throws: a failure
+ * Creates at most one subscription. Does nothing when no item is sync-enabled (unless `hooks.force`). Never throws: a failure
  * is logged, alerted and reported through `hooks.onError`.
  */
 export async function ensureInventoryWebhook(
     deps: ReconcileDeps,
-    hooks?: { onError?: (e: unknown) => void; alert?: Alerter },
+    hooks?: { onError?: (e: unknown) => void; alert?: Alerter; force?: boolean },
 ): Promise<{ recreated: boolean }> {
     const alert = hooks?.alert ?? makeAlerter(deps);
     let recreated = false;
@@ -107,12 +107,15 @@ export async function ensureInventoryWebhook(
     try {
         const config = await deps.db.getConfig();
         if (!config) return { recreated };
-        const enabled = await deps.db.selectOne<{ id: string }>(
-            'items',
-            { consignor_id: config.consignorId, sync_enabled: true },
-            'id',
-        );
-        if (!enabled) return { recreated };
+        // `force` (the admin enabling the first items) makes sure the subscription exists before any item is enabled.
+        if (!hooks?.force) {
+            const enabled = await deps.db.selectOne<{ id: string }>(
+                'items',
+                { consignor_id: config.consignorId, sync_enabled: true },
+                'id',
+            );
+            if (!enabled) return { recreated };
+        }
 
         const wanted = trimSlash(deps.webhookCallbackUrl);
         const subs = await deps.shopify.listWebhookSubscriptions();

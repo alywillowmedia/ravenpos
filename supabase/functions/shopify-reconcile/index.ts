@@ -4,10 +4,9 @@
 // (JSON body {"mode": "scheduled" | "preview" | "confirmed"}).
 
 import { corsHeaders } from '../_shared/cors.ts'
-import { createAlertEmailSender } from '../_shared/shopifyAlertEmail.ts'
+import { createReconcileDeps } from '../_shared/shopifyReconcileDeps.ts'
 import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
-import { createShopifyClient } from '../_shared/shopifySync/client.ts'
 import { resolveReconcileMode, runReconcile } from '../_shared/shopifySync/reconcile.ts'
 
 const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
@@ -34,30 +33,11 @@ Deno.serve(async (req) => {
         // Read the config once; the run reuses it.
         const baseDb = createSyncDb(adminClient)
         const config = await baseDb.getConfig()
-        const db = { ...baseDb, getConfig: async () => config }
         if (!config) {
             return json({ corrections: [], applied: 0, skipped: 0, errors: 0, breakerTripped: false, webhookRecreated: false, stopped: 'no_config' })
         }
 
-        const shopify = createShopifyClient({
-            storeName: config.storeName,
-            clientId: Deno.env.get('SHOPIFY_CLIENT_ID') ?? '',
-            clientSecret: Deno.env.get('SHOPIFY_CLIENT_SECRET') ?? '',
-            fetch: (input, init) => fetch(input, init),
-        })
-
-        const sendEmail = createAlertEmailSender()
-
-        const result = await runReconcile(
-            {
-                db,
-                shopify,
-                alerts: { db, sendEmail },
-                now: () => Date.now(),
-                webhookCallbackUrl: `${Deno.env.get('SUPABASE_URL')}/functions/v1/shopify-webhook`,
-            },
-            mode,
-        )
+        const result = await runReconcile(createReconcileDeps(baseDb, config), mode)
 
         // Item names and SKUs go to an admin only; cron gets counts.
         if (caller !== 'admin') {
