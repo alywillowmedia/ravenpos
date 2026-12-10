@@ -1113,6 +1113,55 @@ SELECT is((SELECT paused_at FROM public.shopify_config WHERE is_active), NULL, '
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts WHERE kind = 'sync_paused'), :alerts_before, 'resume inserts no alert');
 
 -- ---------------------------------------------------------------------------
+-- Keep-mode restore leaves quantity alone for an item that is unsynced both now and in the
+-- snapshot (it is in the restore set only because of rows the snapshot did not list), and
+-- counts a kept extra row only when it is aimed at the snapshot's inventory item id.
+-- ---------------------------------------------------------------------------
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  ('c5000000-0000-0000-0000-000000000091', :'aly', 'SHOPTEST-K1', 'Keep k1 (stranded row)', 5, 10),
+  ('c5000000-0000-0000-0000-000000000092', :'aly', 'SHOPTEST-K2', 'Keep k2 (reversal of old link)', 5, 10);
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
+  shopify_product_id, shopify_variant_id, shopify_inventory_item_id, shopify_available)
+VALUES ('c5000000-0000-0000-0000-000000000093', :'aly', 'SHOPTEST-K3', 'Keep k3 (synced)', 5, 10, TRUE, 'p-K3', 'v-K3', 'inv-K3', 10);
+-- Earlier fixtures may still hold a fresh sending row, which makes a restore refuse; make them stale.
+UPDATE public.shopify_outbox SET claimed_at = now() - interval '3 minutes' WHERE status = 'sending';
+SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batchk \gset
+
+-- After the snapshot: k1 and k2 sell down to 7 and 9 and get rows the snapshot did not list.
+UPDATE public.items SET quantity = 7 WHERE id = 'c5000000-0000-0000-0000-000000000091';
+UPDATE public.items SET quantity = 9 WHERE id = 'c5000000-0000-0000-0000-000000000092';
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status) VALUES
+  ('c5000000-0000-0000-0000-0000000000a4', 'c5000000-0000-0000-0000-000000000091', 'inv-K1-old', -2, 'pending');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, reason) VALUES
+  ('c5000000-0000-0000-0000-0000000000a5', 'c5000000-0000-0000-0000-000000000092', 'inv-K2-old', 1, 'pending', 'reversal');
+-- k3 stops being synced (so it is in the set) and has a kept row for its snapshot link and one for an old link.
+UPDATE public.items SET sync_enabled = FALSE WHERE id = 'c5000000-0000-0000-0000-000000000093';
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status) VALUES
+  ('c5000000-0000-0000-0000-0000000000a6', 'c5000000-0000-0000-0000-000000000093', 'inv-K3', -3, 'pending');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, reason) VALUES
+  ('c5000000-0000-0000-0000-0000000000a7', 'c5000000-0000-0000-0000-000000000093', 'inv-K3-old', -5, 'pending', 'reversal');
+
+SELECT public.restore_shopify_sync_snapshot(:'batchk'::uuid, FALSE) AS resk \gset
+SELECT (:'resk'::jsonb)->>'pre_restore_batch_id' AS prek \gset
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000091'), 7,
+  'keep restore: an item unsynced then and now keeps its quantity despite a stranded row');
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000092'), 9,
+  'keep restore: an item unsynced then and now keeps its quantity despite a reversal aimed at an old link');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000a4'), 'pending',
+  'keep restore leaves the stranded row alone');
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000093'), 7,
+  'keep restore: a synced item gets snapshot quantity (10) plus the kept row aimed at its snapshot link (-3), not the old-link row (-5)');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000093'), TRUE,
+  'keep restore puts the synced item back to synced');
+
+-- Undo: the pre-restore batch must not move the quantity of the unsynced items either.
+SELECT public.restore_shopify_sync_snapshot(:'prek'::uuid, FALSE) AS resk2 \gset
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000091'), 7,
+  'undo of a keep restore: the stranded-row item still has its quantity');
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000092'), 9,
+  'undo of a keep restore: the old-link-reversal item still has its quantity');
+
+-- ---------------------------------------------------------------------------
 -- No active configuration.
 -- ---------------------------------------------------------------------------
 DELETE FROM public.shopify_config;

@@ -266,7 +266,10 @@ $$;
 --  9. extra rows (undelivered, not listed): voided when p_void_pending (stamped with this
 --     call's pre-restore batch, audit only; nothing reads the stamp), otherwise kept;
 -- 10. item columns from item_row; quantity = snapshot quantity + (when the extras are kept)
---     the sum of their deltas, so sales queued since the snapshot stay counted. Ids are
+--     the sum of the deltas of those aimed at item_row's inventory item id (the rule
+--     shopify_undelivered_delta uses; when item_row recorded no link, those aimed at the
+--     link the item has now), so sales queued since the snapshot stay counted;
+--     an item that is unsynced both now and in item_row keeps its quantity. Ids are
 --     nulled first so swapped ids cannot hit the unique index; sync_log on quantity change.
 -- Writes carry sync_origin = 'shopify' so nothing is queued. Consequence for operators: a
 -- row voided by hand after a snapshot that listed it is un-voided by restoring that
@@ -289,6 +292,7 @@ DECLARE
   v_pre uuid;
   v_set uuid[];
   v_targets uuid[];
+  v_new_qty jsonb;
   v_unvoided integer;
   v_voided integer := 0;
   v_reason text;
@@ -424,17 +428,25 @@ BEGIN
   -- Items of the set whose columns differ from their target values. The target quantity
   -- is the snapshot quantity plus the deltas of extra rows still undelivered (none remain
   -- when they were just voided).
-  SELECT COALESCE(array_agg(t.id ORDER BY t.id), ARRAY[]::uuid[]) INTO v_targets
+  SELECT COALESCE(array_agg(t.id ORDER BY t.id), ARRAY[]::uuid[]),
+         COALESCE(jsonb_object_agg(t.id::text, t.new_quantity), '{}'::jsonb)
+  INTO v_targets, v_new_qty
   FROM (
     SELECT i.id, i.quantity, i.shopify_product_id, i.shopify_variant_id,
            i.shopify_inventory_item_id, i.sync_enabled, i.shopify_available,
            i.shopify_level_updated_at, s.item_row AS r,
-           (s.item_row->>'quantity')::integer + COALESCE((
-             SELECT SUM(o.delta)::integer FROM public.shopify_outbox o
-             WHERE o.item_id = i.id
-               AND o.status IN ('pending', 'failed', 'needs_review')
-               AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.outbox_state) e
-                               WHERE (e->>'id')::uuid = o.id)), 0) AS new_quantity
+           CASE
+             WHEN NOT COALESCE(i.sync_enabled, false)
+                  AND NOT COALESCE((s.item_row->>'sync_enabled')::boolean, false)
+               THEN i.quantity
+             ELSE (s.item_row->>'quantity')::integer + COALESCE((
+               SELECT SUM(o.delta)::integer FROM public.shopify_outbox o
+               WHERE o.item_id = i.id
+                 AND o.shopify_inventory_item_id = COALESCE(s.item_row->>'shopify_inventory_item_id', i.shopify_inventory_item_id)
+                 AND o.status IN ('pending', 'failed', 'needs_review')
+                 AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.outbox_state) e
+                                 WHERE (e->>'id')::uuid = o.id)), 0)
+           END AS new_quantity
     FROM public.shopify_sync_snapshots s
     JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
     WHERE s.batch_id = p_batch_id
@@ -463,12 +475,7 @@ BEGIN
 
   WITH targets AS (
     SELECT i.id, i.quantity AS old_quantity, s.item_row AS r,
-           (s.item_row->>'quantity')::integer + COALESCE((
-             SELECT SUM(o.delta)::integer FROM public.shopify_outbox o
-             WHERE o.item_id = i.id
-               AND o.status IN ('pending', 'failed', 'needs_review')
-               AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(s.outbox_state) e
-                               WHERE (e->>'id')::uuid = o.id)), 0) AS new_quantity
+           (v_new_qty->>i.id::text)::integer AS new_quantity
     FROM public.shopify_sync_snapshots s
     JOIN public.items i ON i.id = s.item_id AND i.consignor_id = v_consignor
     WHERE s.batch_id = p_batch_id
