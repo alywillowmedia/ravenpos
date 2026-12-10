@@ -144,7 +144,7 @@ function reasonText(params: Record<string, unknown>): string {
 
 function storeNameOf(params: Record<string, unknown>): string {
     const raw = params.storeName;
-    // 'Alywillow.myshopify.com' pasted from the browser is accepted and reduced to the handle.
+    // A full store address pasted from the browser (scheme, host suffix, trailing slash) is accepted and reduced to the handle.
     const v = typeof raw === 'string' ? normalizeStoreName(raw) : null;
     if (v === null || !STORE_NAME_PATTERN.test(v)) fail('storeName must be a Shopify store handle (letters, digits and hyphens)');
     return v;

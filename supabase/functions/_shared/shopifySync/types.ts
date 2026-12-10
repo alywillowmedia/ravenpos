@@ -7,8 +7,8 @@ export const ALYWILLOW_CONSIGNOR_ID = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
 export const STORE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,59}$/;
 
 /**
- * What an admin typed ('Alywillow', 'x.myshopify.com', 'https://x.myshopify.com/') reduced to a handle:
- * trim, lower-case, drop a leading http(s)://, everything from the first '/', and '.myshopify.com'.
+ * What an admin typed (a bare handle, a store host name, or a full https address) reduced to a handle:
+ * trim, lower-case, drop a leading http(s)://, everything from the first '/', and the Shopify store host suffix.
  * The result may still be invalid; STORE_NAME_PATTERN decides. Mirrors shopify_normalize_store_name in SQL.
  */
 export function normalizeStoreName(input: string): string {

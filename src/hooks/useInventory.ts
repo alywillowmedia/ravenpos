@@ -636,30 +636,6 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
             setItems((prev) => prev.map((item) => (item.id === id ? data : item)));
 
-            // Sync to Shopify if quantity changed and sync is enabled
-            if (quantityChanged && data.sync_enabled && data.shopify_inventory_item_id) {
-                try {
-                    // Set last_sync_source before pushing to prevent webhook loop
-                    await supabase
-                        .from('items')
-                        .update({
-                            last_sync_source: 'ravenpos',
-                            last_synced_at: new Date().toISOString()
-                        })
-                        .eq('id', id);
-
-                    await supabase.functions.invoke('push-to-shopify', {
-                        body: {
-                            item_id: id,
-                            quantity: updates.quantity
-                        }
-                    });
-                } catch (syncError) {
-                    console.error('Failed to sync to Shopify:', id, syncError);
-                    // Don't fail the update if Shopify sync fails
-                }
-            }
-
             return { data, error: null };
         } catch (err) {
             const message = formatSupabaseError(err, 'Failed to update item');
@@ -852,29 +828,6 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
                     if (updateError) {
                         throw updateError;
-                    }
-
-                    // Sync to Shopify if quantity changed and sync is enabled
-                    if (
-                        changes.quantity !== undefined &&
-                        currentItem?.sync_enabled &&
-                        currentItem?.shopify_inventory_item_id
-                    ) {
-                        try {
-                            await supabase
-                                .from('items')
-                                .update({
-                                    last_sync_source: 'ravenpos',
-                                    last_synced_at: new Date().toISOString(),
-                                })
-                                .eq('id', id);
-
-                            await supabase.functions.invoke('push-to-shopify', {
-                                body: { item_id: id, quantity: changes.quantity },
-                            });
-                        } catch (syncError) {
-                            console.error('Failed to sync to Shopify:', id, syncError);
-                        }
                     }
                 } catch (err) {
                     const itemName = originalItems.find((i) => i.id === id)?.name || id;

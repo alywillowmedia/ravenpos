@@ -2,14 +2,9 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-// Scans every .ts file under supabase/functions. The legacy Shopify functions
-// (push-to-shopify, force-sync-from-shopify, import-shopify-products,
-// get-shopify-locations, _shared/shopify.ts) still exist today (shopify-webhook was
-// already replaced by the new handler),
-// so assertions they currently violate are marked `it.fails`. Task 11 removes the
-// legacy functions; at that point Vitest reports each `it.fails` as a failure
-// ("expected to fail but passed") and Task 11 must flip them to plain `it`.
-// The assertions that already hold are plain `it` and guard from now on.
+// Scans every .ts file under supabase/functions (comments included). The legacy
+// browser-driven Shopify functions are retired stubs, so every assertion here is a
+// plain `it` and guards from now on.
 
 const ROOT = join(__dirname, '..', '..', 'supabase', 'functions');
 const CLIENT = join('_shared', 'shopifySync', 'client.ts');
@@ -60,8 +55,7 @@ describe('Shopify allow-list (static scan of supabase/functions)', () => {
         });
     }
 
-    // Legacy code builds myshopify.com URLs in _shared/shopify.ts and get-shopify-locations.
-    it.fails('myshopify.com appears only in _shared/shopifySync/client.ts (legacy files still reference it until Task 11)', () => {
+    it('myshopify.com appears only in _shared/shopifySync/client.ts', () => {
         const offenders = filesContaining('myshopify.com').filter((f) => f !== CLIENT_REL);
         expect(offenders).toEqual([]);
     });

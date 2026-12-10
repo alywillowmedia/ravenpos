@@ -328,36 +328,6 @@ export function useSales() {
             if (saleError) throw saleError;
 
             // Inventory is decremented atomically inside create_pos_sale_with_items.
-            // Keep Shopify sync as a best-effort follow-up for synced items.
-            for (const cartItem of cartItems) {
-                if (cartItem.item.is_custom_sale_item) {
-                    continue;
-                }
-
-                // Push to Shopify if sync is enabled
-                if (cartItem.item.sync_enabled && cartItem.item.shopify_inventory_item_id) {
-                    try {
-                        // Set last_sync_source before pushing to prevent webhook loop
-                        await supabase
-                            .from('items')
-                            .update({
-                                last_sync_source: 'ravenpos',
-                                last_synced_at: new Date().toISOString()
-                            })
-                            .eq('id', cartItem.item.id);
-
-                        await supabase.functions.invoke('push-to-shopify', {
-                            body: {
-                                item_id: cartItem.item.id,
-                                adjustment: -cartItem.quantity
-                            }
-                        });
-                    } catch (syncError) {
-                        console.error('Failed to sync to Shopify:', cartItem.item.id, syncError);
-                        // Don't fail the sale if Shopify sync fails
-                    }
-                }
-            }
 
             return { data: { ...(sale as Sale), card_last4: cardEntry?.card_last4 || null }, error: null, attemptedSaleId };
         } catch (err) {

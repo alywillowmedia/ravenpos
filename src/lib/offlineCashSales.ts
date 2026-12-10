@@ -72,7 +72,7 @@ export async function getOfflineUnsyncedCashNetTotal(options?: {
 }
 
 async function syncSingleQueueEntry(entry: OfflineCashSaleQueueEntry): Promise<void> {
-    const { sale, sale_items, inventory_adjustments } = entry.payload;
+    const { sale, sale_items } = entry.payload;
 
     const { error: saleCreateError } = await supabase.rpc('create_pos_sale_with_items', {
         p_sale: sale,
@@ -95,39 +95,6 @@ async function syncSingleQueueEntry(entry: OfflineCashSaleQueueEntry): Promise<v
 
         if (saleItemsError) {
             throw saleItemsError;
-        }
-    }
-
-    for (const adjustment of inventory_adjustments) {
-        const { data: itemData, error: itemFetchError } = await supabase
-            .from('items')
-            .select('id, quantity, sync_enabled, shopify_inventory_item_id')
-            .eq('id', adjustment.item_id)
-            .single();
-
-        if (itemFetchError) {
-            throw itemFetchError;
-        }
-
-        if (itemData.sync_enabled && itemData.shopify_inventory_item_id) {
-            try {
-                await supabase
-                    .from('items')
-                    .update({
-                        last_sync_source: 'ravenpos',
-                        last_synced_at: new Date().toISOString(),
-                    })
-                    .eq('id', adjustment.item_id);
-
-                await supabase.functions.invoke('push-to-shopify', {
-                    body: {
-                        item_id: adjustment.item_id,
-                        adjustment: -adjustment.quantity_sold,
-                    },
-                });
-            } catch (shopifyError) {
-                console.error('Offline sync: failed to push inventory to Shopify', adjustment.item_id, shopifyError);
-            }
         }
     }
 }

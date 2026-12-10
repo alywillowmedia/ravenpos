@@ -246,10 +246,10 @@ export function useRefunds() {
             // Restock items if requested
             for (const item of items) {
                 if (item.restocked && item.quantity > 0 && item.item_id) {
-                    // Get current item data including Shopify sync settings
+                    // Get current item quantities
                     const { data: currentItem } = await supabase
                         .from('items')
-                        .select('quantity, qty_unlabeled, sync_enabled, shopify_inventory_item_id')
+                        .select('quantity, qty_unlabeled')
                         .eq('id', item.item_id)
                         .single();
 
@@ -265,30 +265,6 @@ export function useRefunds() {
 
                         if (updateError) {
                             console.error('Failed to update quantity for item:', item.item_id);
-                        }
-
-                        // Push to Shopify if sync is enabled
-                        if (currentItem.sync_enabled && currentItem.shopify_inventory_item_id) {
-                            try {
-                                // Set last_sync_source before pushing to prevent webhook loop
-                                await supabase
-                                    .from('items')
-                                    .update({
-                                        last_sync_source: 'ravenpos',
-                                        last_synced_at: new Date().toISOString()
-                                    })
-                                    .eq('id', item.item_id);
-
-                                await supabase.functions.invoke('push-to-shopify', {
-                                    body: {
-                                        item_id: item.item_id,
-                                        adjustment: item.quantity // Positive adjustment to add back inventory
-                                    }
-                                });
-                            } catch (syncError) {
-                                console.error('Failed to sync restock to Shopify:', item.item_id, syncError);
-                                // Don't fail the refund if Shopify sync fails
-                            }
                         }
                     }
                 }
