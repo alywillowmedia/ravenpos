@@ -188,6 +188,14 @@ BEGIN
     FROM public.shopify_outbox o
     WHERE o.status = 'pending'
       AND o.next_attempt_at <= now()
+      -- Only items that are currently synced and still linked to this inventory item:
+      -- after a restore, rows of unlinked/disabled items stay pending and are never sent.
+      AND EXISTS (
+        SELECT 1 FROM public.items it
+        WHERE it.id = o.item_id
+          AND it.sync_enabled IS TRUE
+          AND it.shopify_inventory_item_id = o.shopify_inventory_item_id
+      )
       AND NOT EXISTS (
         SELECT 1 FROM public.shopify_outbox s
         WHERE s.shopify_inventory_item_id = o.shopify_inventory_item_id
