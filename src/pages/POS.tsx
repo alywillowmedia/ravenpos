@@ -39,6 +39,7 @@ import type { ReceiptData } from '../types/receipt';
 import type { InvoiceEmailData } from '../types/invoice';
 import { floorCashCents, getCashRounding, roundCashAmount } from '../lib/cashRounding';
 import type { OfflineSalesSyncStatus } from '../types/offline';
+import { belowZeroWarning, canSellQuantity } from '../lib/syncedQuantity';
 
 const STRIPE_READER_MODE_KEY = 'ravenpos-stripe-reader-mode';
 const STRIPE_READER_LOCATION_KEY = 'ravenpos-stripe-reader-location-id';
@@ -867,7 +868,7 @@ export function POS() {
         if (existingIndex >= 0) {
             // Increment quantity
             const existing = cart[existingIndex];
-            if (existing.quantity >= existing.item.quantity) {
+            if (!canSellQuantity(existing.item, existing.quantity + 1)) {
                 setScanError('No more in stock');
                 setScanInput('');
                 return;
@@ -891,7 +892,7 @@ export function POS() {
             return;
         }
 
-        if (item.quantity <= 0) {
+        if (!canSellQuantity(item, 1)) {
             setScanError('Out of stock');
             setScanInput('');
             return;
@@ -970,6 +971,8 @@ export function POS() {
             shopify_variant_id: null,
             shopify_inventory_item_id: null,
             sync_enabled: false,
+            shopify_available: null,
+            shopify_level_updated_at: null,
             last_sync_source: null,
             last_synced_at: null,
             is_custom_sale_item: true,
@@ -988,7 +991,7 @@ export function POS() {
         }
 
         const item = cart[index];
-        if (!isCustomSaleItem(item.item) && newQty > item.item.quantity) {
+        if (!isCustomSaleItem(item.item) && !canSellQuantity(item.item, newQty)) {
             setScanError(`Only ${item.item.quantity} in stock`);
             return;
         }
@@ -2306,6 +2309,11 @@ export function POS() {
                                                 <p className="text-xs font-mono text-[var(--color-muted)]">
                                                     {item.item.is_custom_sale_item ? 'Custom sale item' : item.item.sku}
                                                 </p>
+                                                {belowZeroWarning(item.item, item.quantity) && (
+                                                    <p className="text-xs text-[var(--color-warning)]">
+                                                        {belowZeroWarning(item.item, item.quantity)}
+                                                    </p>
+                                                )}
                                                 {item.discount && (
                                                     <span className="inline-flex items-center gap-1 mt-1 px-2 py-0.5 text-xs font-medium bg-[var(--color-success-bg)] text-[var(--color-success)] rounded-full">
                                                         <DiscountIcon />
@@ -3884,7 +3892,7 @@ export function POS() {
                     const existingIndex = cart.findIndex((ci) => ci.item.sku === item.sku);
                     if (existingIndex >= 0) {
                         const existing = cart[existingIndex];
-                        if (existing.quantity >= existing.item.quantity) {
+                        if (!canSellQuantity(existing.item, existing.quantity + 1)) {
                             setScanError('No more in stock');
                             return;
                         }
@@ -3896,7 +3904,7 @@ export function POS() {
                         );
                         setCart((prev) => prev.map((ci, i) => (i === existingIndex ? updated : ci)));
                     } else {
-                        if (item.quantity <= 0) {
+                        if (!canSellQuantity(item, 1)) {
                             setScanError('Out of stock');
                             return;
                         }

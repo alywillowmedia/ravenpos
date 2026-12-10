@@ -2,6 +2,7 @@ import { useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { calculateProRatedRefundAmount } from '../lib/refundCalculations';
 import { allocateRefundToTenders, getSaleTenders, sumTenderAmounts } from '../lib/tenders';
+import { describeAdjustError, isSyncedItem, splitQuantityUpdate } from '../lib/syncedQuantity';
 import type { Sale, SaleItem, RefundItem, Refund, PaymentBreakdownEntry } from '../types';
 
 interface SaleWithItems {
@@ -20,6 +21,8 @@ interface ProcessRefundResult {
     stripe_refund_id?: string;
     // How the refund was split back across the sale's tenders
     allocation: PaymentBreakdownEntry[];
+    // Restocks of items synced with Shopify that could not be applied (the refund itself went through)
+    restock_warnings: string[];
 }
 
 export function useRefunds() {
@@ -244,27 +247,43 @@ export function useRefunds() {
             if (refundError) throw refundError;
 
             // Restock items if requested
+            const restockWarnings: string[] = [];
             for (const item of items) {
                 if (item.restocked && item.quantity > 0 && item.item_id) {
                     // Get current item quantities
                     const { data: currentItem } = await supabase
                         .from('items')
-                        .select('quantity, qty_unlabeled')
+                        .select('quantity, qty_unlabeled, consignor_id, sync_enabled')
                         .eq('id', item.item_id)
                         .single();
 
                     if (currentItem) {
                         // Update local quantity and add to unlabeled count (restocked items need new labels)
+                        // Items synced with Shopify take the quantity as a relative adjustment instead.
+                        const { updates: restockUpdates, delta } = splitQuantityUpdate(currentItem, {
+                            quantity: currentItem.quantity + item.quantity,
+                            qty_unlabeled: (currentItem.qty_unlabeled || 0) + item.quantity
+                        });
                         const { error: updateError } = await supabase
                             .from('items')
-                            .update({
-                                quantity: currentItem.quantity + item.quantity,
-                                qty_unlabeled: (currentItem.qty_unlabeled || 0) + item.quantity
-                            })
+                            .update(restockUpdates)
                             .eq('id', item.item_id);
 
                         if (updateError) {
                             console.error('Failed to update quantity for item:', item.item_id);
+                            if (isSyncedItem(currentItem)) {
+                                restockWarnings.push(`${item.name}: the count was not changed.`);
+                            }
+                        } else if (delta !== 0) {
+                            const { error: adjustError } = await supabase.rpc('adjust_synced_item_quantity', {
+                                p_item_id: item.item_id,
+                                p_delta: delta,
+                                p_reason: 'refund_restock',
+                            });
+                            if (adjustError) {
+                                console.error('Failed to restock synced item:', item.item_id);
+                                restockWarnings.push(`${item.name}: the count was not changed. ${describeAdjustError(adjustError)}`);
+                            }
                         }
                     }
                 }
@@ -309,6 +328,7 @@ export function useRefunds() {
                     refund: { ...refund, items } as Refund,
                     stripe_refund_id,
                     allocation,
+                    restock_warnings: restockWarnings,
                 },
                 error: null,
             };

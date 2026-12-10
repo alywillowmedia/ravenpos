@@ -6,6 +6,8 @@ import { ImageUpload } from '../ui/ImageUpload';
 import { useCategories } from '../../hooks/useCategories';
 import type { Item } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
+import { isSyncedItem } from '../../lib/syncedQuantity';
+import { SyncedQuantityFields } from '../inventory/SyncedQuantityFields';
 
 interface VendorItemFormProps {
     item?: Item;
@@ -31,6 +33,9 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
     const { categories } = useCategories();
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    // Items synced with Shopify take the count as a relative "Adjust by", never an absolute value.
+    const isSynced = item ? isSyncedItem(item) : false;
+    const [adjustBy, setAdjustBy] = useState<number | ''>(0);
 
     const [formData, setFormData] = useState<VendorItemFormData>({
         sku: item?.sku || '',
@@ -61,7 +66,9 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
         e.preventDefault();
         setError(null);
 
-        const normalizedQuantity = formData.quantity === '' ? 1 : formData.quantity;
+        const normalizedQuantity = isSynced && item
+            ? item.quantity + (adjustBy === '' ? 0 : adjustBy)
+            : formData.quantity === '' ? 1 : formData.quantity;
         const normalizedPrice = formData.price === '' ? 0 : formData.price;
         const normalizedCompareAtPrice = formData.compare_at_price === '' ? null : formData.compare_at_price;
 
@@ -169,18 +176,27 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
                     />
 
                     <div className="grid grid-cols-2 gap-3">
-                        <Input
-                            label="Quantity"
-                            type="number"
-                            min="1"
-                            value={formData.quantity}
-                            onChange={(e) => updateField('quantity', parseIntegerInput(e.target.value))}
-                            onBlur={() => {
-                                if (formData.quantity === '') {
-                                    updateField('quantity', 1);
-                                }
-                            }}
-                        />
+                        {isSynced && item ? (
+                            <SyncedQuantityFields
+                                quantityLabel="Quantity"
+                                quantity={item.quantity}
+                                adjustBy={adjustBy}
+                                onAdjustByChange={setAdjustBy}
+                            />
+                        ) : (
+                            <Input
+                                label="Quantity"
+                                type="number"
+                                min="1"
+                                value={formData.quantity}
+                                onChange={(e) => updateField('quantity', parseIntegerInput(e.target.value))}
+                                onBlur={() => {
+                                    if (formData.quantity === '') {
+                                        updateField('quantity', 1);
+                                    }
+                                }}
+                            />
+                        )}
                         <Input
                             label="Price"
                             type="number"

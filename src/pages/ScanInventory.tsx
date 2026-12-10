@@ -7,6 +7,7 @@ import { EmptyState } from '../components/ui/EmptyState';
 import { Input } from '../components/ui/Input';
 import { useInventory } from '../hooks/useInventory';
 import { cn } from '../lib/utils';
+import { isSyncedItem } from '../lib/syncedQuantity';
 import type { Item } from '../types';
 
 type ScanMode = 'add' | 'remove';
@@ -19,7 +20,7 @@ interface ScannedItem {
 const headerCellStyles = 'px-5 py-2.5 text-[12.5px] font-medium text-[var(--color-muted)] whitespace-nowrap';
 
 export function ScanInventory() {
-    const { getItemBySku, updateItem } = useInventory({ autoFetch: false });
+    const { getItemBySku, updateItem, adjustQuantity } = useInventory({ autoFetch: false });
     const [mode, setMode] = useState<ScanMode>('add');
     const [scanInput, setScanInput] = useState('');
     const [scannedItems, setScannedItems] = useState<ScannedItem[]>([]);
@@ -109,21 +110,24 @@ export function ScanInventory() {
         setError(null);
 
         try {
-            const updates = scannedItems.map(si => {
+            // Process updates sequentially to avoid conflicts
+            for (const si of scannedItems) {
+                if (isSyncedItem(si.item)) {
+                    // Synced with Shopify: a relative adjustment, not clamped at zero.
+                    const delta = mode === 'add' ? si.quantityChange : -si.quantityChange;
+                    const adjustment = await adjustQuantity(si.item.id, delta, 'scan_inventory');
+                    if (adjustment.error) {
+                        throw new Error(adjustment.error);
+                    }
+                    continue;
+                }
+
                 const currentQuantity = si.item.quantity;
                 const newQuantity = mode === 'add'
                     ? currentQuantity + si.quantityChange
                     : Math.max(0, currentQuantity - si.quantityChange);
 
-                return {
-                    id: si.item.id,
-                    quantity: newQuantity
-                };
-            });
-
-            // Process updates sequentially to avoid conflicts
-            for (const update of updates) {
-                const result = await updateItem(update.id, { quantity: update.quantity });
+                const result = await updateItem(si.item.id, { quantity: newQuantity });
                 if (result.error) {
                     throw new Error(result.error);
                 }
@@ -231,7 +235,9 @@ export function ScanInventory() {
                                         {scannedItems.map((si, index) => {
                                             const newQuantity = mode === 'add'
                                                 ? si.item.quantity + si.quantityChange
-                                                : Math.max(0, si.item.quantity - si.quantityChange);
+                                                : isSyncedItem(si.item)
+                                                    ? si.item.quantity - si.quantityChange
+                                                    : Math.max(0, si.item.quantity - si.quantityChange);
 
                                             return (
                                                 <tr key={si.item.id} className="hover:bg-[var(--color-surface-hover)]">

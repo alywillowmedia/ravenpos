@@ -5,6 +5,14 @@ import { generateSKU } from '../lib/utils';
 import { formatSupabaseError } from '../lib/supabaseError';
 import { limitProductTitle } from '../lib/inventoryLimits';
 import {
+    countNotChangedMessage,
+    describeAdjustError,
+    isSyncedItem,
+    splitQuantityUpdate,
+    type QuantityAdjustReason,
+    type SyncedQuantityItem,
+} from '../lib/syncedQuantity';
+import {
     applyEffectiveConsignorTerms,
     getLocalDateString,
     type ConsignorRateSchedule,
@@ -103,6 +111,29 @@ function applyInventoryFilters<T extends FilterableInventoryQuery<T>>(
 
     return nextQuery;
 }
+
+/**
+ * Applies a relative quantity change to a synced item through the adjustment RPC (the
+ * database refuses direct quantity writes on synced items). Never falls back to a direct
+ * write: if the item is no longer synced the caller is told to reload.
+ */
+async function adjustSyncedQuantity(
+    itemId: string,
+    delta: number,
+    reason: QuantityAdjustReason
+): Promise<{ quantity: number | null; error: string | null }> {
+    const { data, error } = await supabase.rpc('adjust_synced_item_quantity', {
+        p_item_id: itemId,
+        p_delta: delta,
+        p_reason: reason,
+    });
+    if (error) {
+        return { quantity: null, error: describeAdjustError(error) };
+    }
+    return { quantity: typeof data === 'number' ? data : null, error: null };
+}
+
+const SYNC_FIELDS_SELECT = 'id, quantity, qty_unlabeled, consignor_id, sync_enabled';
 
 export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions) {
     const options = typeof consignorIdOrOptions === 'string'
@@ -599,13 +630,39 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
         }
     };
 
-    const updateItem = async (id: string, updates: Partial<ItemInput>) => {
+    const adjustQuantity = async (id: string, delta: number, reason: QuantityAdjustReason) => {
+        const result = await adjustSyncedQuantity(id, delta, reason);
+        if (!result.error && result.quantity !== null) {
+            const newQuantity = result.quantity;
+            setItems((prev) => prev.map((i) => (i.id === id ? { ...i, quantity: newQuantity } : i)));
+        }
+        return result;
+    };
+
+    const updateItem = async (
+        id: string,
+        updates: Partial<ItemInput>,
+        options?: { reason?: QuantityAdjustReason }
+    ) => {
         try {
             // Get current item to check for quantity changes
             const currentItem = items.find((i) => i.id === id);
             const quantityChanged = updates.quantity !== undefined &&
                 currentItem &&
                 updates.quantity !== currentItem.quantity;
+
+            // Synced items cannot take an absolute quantity. If the item is not in this
+            // hook's list, look up what decides it before writing.
+            let syncSource: SyncedQuantityItem | null | undefined = currentItem;
+            if (!syncSource && updates.quantity !== undefined) {
+                const { data: found, error: lookupError } = await supabase
+                    .from('items')
+                    .select(SYNC_FIELDS_SELECT)
+                    .eq('id', id)
+                    .maybeSingle();
+                if (lookupError) throw lookupError;
+                syncSource = found as SyncedQuantityItem | null;
+            }
 
             // If quantity is increasing, add the difference to qty_unlabeled (new stock needs labels)
             const finalUpdates = { ...updates };
@@ -622,24 +679,53 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                 // (we assume labeled items were sold/removed, not unlabeled ones)
             }
 
-            const { data, error: updateError } = await supabase
-                .from('items')
-                .update(finalUpdates)
-                .eq('id', id)
-	                .select(`
+            // Synced item: the quantity leaves the update and is applied as a delta below.
+            // Any other item: the same object comes back and nothing else changes.
+            const split = syncSource && updates.quantity !== undefined
+                ? splitQuantityUpdate(syncSource, finalUpdates)
+                : { updates: finalUpdates, delta: 0 };
+            const syncedWrite = Boolean(syncSource && updates.quantity !== undefined && isSyncedItem(syncSource));
+
+            const { data, error: updateError } = syncedWrite && Object.keys(split.updates).length === 0
+                ? await supabase
+                    .from('items')
+                    .select(`
 	          *,
 	          consignor:consignors!inner(id, consignor_number, name, is_active)
 	        `)
-                .single();
+                    .eq('id', id)
+                    .single()
+                : await supabase
+                    .from('items')
+                    .update(split.updates)
+                    .eq('id', id)
+	                    .select(`
+	          *,
+	          consignor:consignors!inner(id, consignor_number, name, is_active)
+	        `)
+                    .single();
 
             if (updateError) throw updateError;
 
-            setItems((prev) => prev.map((item) => (item.id === id ? data : item)));
+            let savedItem = data as Item;
+            if (split.delta !== 0) {
+                const adjustment = await adjustSyncedQuantity(id, split.delta, options?.reason ?? 'manual_edit');
+                if (adjustment.error) {
+                    // The other fields are saved; the count is not.
+                    setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
+                    return { data: null, error: countNotChangedMessage(adjustment.error) };
+                }
+                if (adjustment.quantity !== null) {
+                    savedItem = { ...savedItem, quantity: adjustment.quantity };
+                }
+            }
 
-            return { data, error: null };
+            setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
+
+            return { data: savedItem, error: null };
         } catch (err) {
             const message = formatSupabaseError(err, 'Failed to update item');
-            return { data: null, error: message };
+            return { data: null, error: describeAdjustError({ message }) };
         }
     };
 
@@ -712,6 +798,12 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
         try {
             const item = items.find((i) => i.id === id);
             if (!item) throw new Error('Item not found');
+
+            if (isSyncedItem(item)) {
+                // Synced items take a relative adjustment (and may go below zero).
+                const adjustment = await adjustQuantity(id, -amount, 'manual_edit');
+                return { error: adjustment.error };
+            }
 
             const newQuantity = Math.max(0, item.quantity - amount);
 
@@ -821,17 +913,32 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                         finalChanges.qty_unlabeled = (currentItem.qty_unlabeled || 0) + quantityDiff;
                     }
 
-                    const { error: updateError } = await supabase
-                        .from('items')
-                        .update(finalChanges)
-                        .eq('id', id);
+                    // Synced item: the quantity leaves the update and is applied as a delta after.
+                    const split = currentItem && changes.quantity !== undefined
+                        ? splitQuantityUpdate(currentItem, finalChanges)
+                        : { updates: finalChanges, delta: 0 };
+                    const syncedWrite = Boolean(currentItem && changes.quantity !== undefined && isSyncedItem(currentItem));
 
-                    if (updateError) {
-                        throw updateError;
+                    if (!(syncedWrite && Object.keys(split.updates).length === 0)) {
+                        const { error: updateError } = await supabase
+                            .from('items')
+                            .update(split.updates)
+                            .eq('id', id);
+
+                        if (updateError) {
+                            throw updateError;
+                        }
+                    }
+
+                    if (split.delta !== 0) {
+                        const adjustment = await adjustSyncedQuantity(id, split.delta, 'bulk_edit');
+                        if (adjustment.error) {
+                            throw new Error(countNotChangedMessage(adjustment.error));
+                        }
                     }
                 } catch (err) {
                     const itemName = originalItems.find((i) => i.id === id)?.name || id;
-                    errors.push(`${itemName}: ${formatSupabaseError(err, 'Update failed')}`);
+                    errors.push(`${itemName}: ${describeAdjustError({ message: formatSupabaseError(err, 'Update failed') })}`);
                 }
             });
 
@@ -863,6 +970,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
         createItems,
         updateItem,
         updateItems,
+        adjustQuantity,
         deleteItem,
         getItemBySku,
         decrementQuantity,

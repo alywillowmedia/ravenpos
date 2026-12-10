@@ -4,6 +4,7 @@ import { Select } from '../ui/Select';
 import { Badge } from '../ui/Badge';
 import type { Item, ItemInput } from '../../types';
 import type { StagedChange } from '../../hooks/useBulkEdit';
+import { isSyncedItem } from '../../lib/syncedQuantity';
 
 interface BulkEditTableProps {
     items: Item[];
@@ -61,6 +62,8 @@ export function BulkEditTable({
         if (Number.isNaN(parsedQuantity) || parsedQuantity < 0) return;
 
         items.forEach((item) => {
+            // Items synced with Shopify change by "Adjust by" only, never an absolute count.
+            if (isSyncedItem(item)) return;
             onStageChange(item.id, 'quantity', parsedQuantity, item.quantity);
         });
     }, [bulkQuantity, items, onStageChange]);
@@ -266,17 +269,38 @@ export function BulkEditTable({
 
                                     {/* Quantity (editable) */}
                                     <td className="px-3 py-2">
-                                        <Input
-                                            type="number"
-                                            min="0"
-                                            value={String(getFieldValue(item, 'quantity'))}
-                                            onChange={(e) => {
-                                                const newValue = parseInt(e.target.value) || 0;
-                                                onStageChange(item.id, 'quantity', newValue, item.quantity);
-                                            }}
-                                            inputSize="sm"
-                                            className="w-full"
-                                        />
+                                        {isSyncedItem(item) ? (
+                                            <div className="space-y-0.5">
+                                                <Input
+                                                    type="number"
+                                                    step="1"
+                                                    value={Number(getFieldValue(item, 'quantity')) - item.quantity}
+                                                    onChange={(e) => {
+                                                        const adjust = parseInt(e.target.value, 10) || 0;
+                                                        onStageChange(item.id, 'quantity', item.quantity + adjust, item.quantity);
+                                                    }}
+                                                    aria-label={`Adjust by for ${item.name} (count ${item.quantity})`}
+                                                    title="Adjust by"
+                                                    inputSize="sm"
+                                                    className="w-full"
+                                                />
+                                                <p className="text-[10px] leading-tight text-[var(--color-muted)]">
+                                                    Count {item.quantity} · Synced with Shopify
+                                                </p>
+                                            </div>
+                                        ) : (
+                                            <Input
+                                                type="number"
+                                                min="0"
+                                                value={String(getFieldValue(item, 'quantity'))}
+                                                onChange={(e) => {
+                                                    const newValue = parseInt(e.target.value) || 0;
+                                                    onStageChange(item.id, 'quantity', newValue, item.quantity);
+                                                }}
+                                                inputSize="sm"
+                                                className="w-full"
+                                            />
+                                        )}
                                     </td>
 
                                     {/* Category (editable) */}

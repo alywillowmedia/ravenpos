@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import { formatSupabaseError } from './supabaseError';
 import { createCartItem } from './tax';
+import { canSellQuantity } from './syncedQuantity';
 import type { CartItem, Customer, Discount, Item } from '../types';
 
 export interface PosSavedCart {
@@ -181,12 +182,15 @@ export async function restorePosSavedCart(savedCart: PosSavedCart): Promise<{ da
             }
 
             const latestItem = latestItemsById.get(savedProduct.id);
-            if (!latestItem || latestItem.quantity <= 0) {
+            if (!latestItem || !canSellQuantity(latestItem, 1)) {
                 unavailableCount += 1;
                 continue;
             }
 
-            const restoredQuantity = Math.min(savedItem.quantity, latestItem.quantity);
+            // Items synced with Shopify may be sold below zero, so their saved quantity stands.
+            const restoredQuantity = canSellQuantity(latestItem, savedItem.quantity)
+                ? savedItem.quantity
+                : Math.min(savedItem.quantity, latestItem.quantity);
             if (restoredQuantity < savedItem.quantity) {
                 adjustedCount += 1;
             }

@@ -77,6 +77,9 @@ export interface Item {
     shopify_variant_id: string | null;
     shopify_inventory_item_id: string | null;
     sync_enabled: boolean;
+    // Read-only: written by the sync, never by the app
+    shopify_available: number | null;
+    shopify_level_updated_at: string | null;
     last_sync_source: string | null;
     last_synced_at: string | null;
     is_custom_sale_item?: boolean;

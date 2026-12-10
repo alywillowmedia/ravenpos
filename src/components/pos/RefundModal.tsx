@@ -43,6 +43,7 @@ export function RefundModal({ isOpen, onClose }: RefundModalProps) {
         payment_breakdown: PaymentBreakdownEntry[];
         stripe_refund_id?: string;
         items: RefundItem[];
+        restock_warnings: string[];
     } | null>(null);
     const [isPrinting, setIsPrinting] = useState(false);
     const [isEmailing, setIsEmailing] = useState(false);
@@ -217,6 +218,7 @@ export function RefundModal({ isOpen, onClose }: RefundModalProps) {
             payment_breakdown: data.allocation,
             stripe_refund_id: data.stripe_refund_id,
             items: selectedItems,
+            restock_warnings: data.restock_warnings,
         });
         setStep('success');
     };
@@ -510,6 +512,17 @@ export function RefundModal({ isOpen, onClose }: RefundModalProps) {
                         {formatCurrency(completedRefund?.refund_amount || 0)} refunded to {(completedRefund?.payment_breakdown || []).map((entry) => `${describeTender(entry)} ${formatCurrency(entry.amount)}`).join(' + ')}
                     </p>
                 </div>
+
+                {(completedRefund?.restock_warnings.length ?? 0) > 0 && (
+                    <div role="alert" className="p-3 rounded-lg bg-[var(--color-danger-bg)] text-[var(--color-danger)] text-sm text-left">
+                        <p className="font-medium">The refund went through, but some stock counts were not updated:</p>
+                        <ul className="list-disc pl-5">
+                            {completedRefund!.restock_warnings.map((warning) => (
+                                <li key={warning}>{warning}</li>
+                            ))}
+                        </ul>
+                    </div>
+                )}
 
                 {/* Success/Error Messages */}
                 {emailSuccess && (

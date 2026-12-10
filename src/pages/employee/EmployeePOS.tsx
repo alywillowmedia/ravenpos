@@ -19,6 +19,7 @@ import { formatCurrency } from '../../lib/utils';
 import { formatSupabaseError } from '../../lib/supabaseError';
 import { supabase } from '../../lib/supabase';
 import type { CartItem, Customer, CustomerInput, Discount, Item, PaymentMethod } from '../../types';
+import { belowZeroWarning, canSellQuantity } from '../../lib/syncedQuantity';
 
 export function EmployeePOS() {
     const scannerRef = useRef<HTMLInputElement>(null);
@@ -123,7 +124,7 @@ export function EmployeePOS() {
         const existingIndex = cart.findIndex((ci) => ci.item.sku === sku);
         if (existingIndex >= 0) {
             const existing = cart[existingIndex];
-            if (existing.quantity >= existing.item.quantity) {
+            if (!canSellQuantity(existing.item, existing.quantity + 1)) {
                 setScanError('No more in stock');
                 setScanInput('');
                 return;
@@ -146,7 +147,7 @@ export function EmployeePOS() {
             return;
         }
 
-        if (item.quantity <= 0) {
+        if (!canSellQuantity(item, 1)) {
             setScanError('Out of stock');
             setScanInput('');
             return;
@@ -163,7 +164,7 @@ export function EmployeePOS() {
             return;
         }
         const item = cart[index];
-        if (newQty > item.item.quantity) {
+        if (!canSellQuantity(item.item, newQty)) {
             setScanError(`Only ${item.item.quantity} in stock`);
             return;
         }
@@ -363,6 +364,11 @@ export function EmployeePOS() {
                                                     <p className="text-xs text-[var(--color-muted)]">{item.item.variant_summary}</p>
                                                 )}
                                                 <p className="text-xs font-mono text-[var(--color-muted)]">{item.item.sku}</p>
+                                                {belowZeroWarning(item.item, item.quantity) && (
+                                                    <p className="text-xs text-[var(--color-warning)]">
+                                                        {belowZeroWarning(item.item, item.quantity)}
+                                                    </p>
+                                                )}
                                             </div>
                                             <div className="flex items-center gap-2">
                                                 <button

@@ -109,7 +109,7 @@ export function ChangeSummaryModal({
                     <InfoIcon className="text-[var(--color-warning)] flex-shrink-0 mt-0.5" />
                     <p className="text-xs text-[var(--color-warning)]">
                         These changes will be applied immediately and cannot be undone.
-                        Items with Shopify sync enabled will also be updated in Shopify.
+                        Counts of items synced with Shopify are changed as adjustments, which are then sent to Shopify.
                     </p>
                 </div>
             </div>
