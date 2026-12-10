@@ -134,7 +134,7 @@ describe('rpc contract', () => {
 
     it('scans a non-trivial set of calls', () => {
         const all = sourceFiles.map((f) => readFileSync(f, 'utf8')).join('\n');
-        expect((all.match(/\.rpc\s*(?:<[^()]*?>)?\s*\(\s*'/g) ?? []).length).toBeGreaterThanOrEqual(7);
+        expect((all.match(/\.rpc\s*(?:<[^()]*?>)?\s*\(\s*'/g) ?? []).length).toBeGreaterThanOrEqual(12);
     });
 
     it('every .rpc call in the Shopify edge code matches a migration function signature', () => {

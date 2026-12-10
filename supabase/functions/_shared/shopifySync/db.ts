@@ -27,7 +27,8 @@ export function createSyncDb(client: ReturnType<typeof createServiceClient>): Sy
         async selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null> {
             let q = client.from(table).select(columns)
             for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
-            const { data, error } = await q.maybeSingle()
+            // limit(1): the first matching row; several matches are not an error.
+            const { data, error } = await q.limit(1).maybeSingle()
             if (error) throw new SyncDbError(`select from ${table} failed: ${error.message}`, error.code)
             return (data as T | null) ?? null
         },

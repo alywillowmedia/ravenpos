@@ -211,5 +211,26 @@ SELECT throws_ok(
   'deleted config: changing an existing link is refused'
 );
 
+-- The cron migration schedules nothing where its settings are unset (the local database).
+-- Passes either way when pg_cron is absent; when it is present, no shopify-* job may exist
+-- unless the settings really are configured here.
+DO $$
+DECLARE
+  n integer := 0;
+BEGIN
+  IF to_regclass('cron.job') IS NOT NULL THEN
+    EXECUTE $q$SELECT count(*)::integer FROM cron.job WHERE jobname LIKE 'shopify-%'$q$ INTO n;
+  END IF;
+  PERFORM set_config('test.shopify_cron_jobs', n::text, true);
+END $$;
+SELECT is(
+  current_setting('test.shopify_cron_jobs')::integer,
+  CASE WHEN to_regclass('cron.job') IS NOT NULL
+        AND NULLIF(current_setting('app.settings.supabase_url', true), '') IS NOT NULL
+        AND NULLIF(current_setting('app.settings.shopify_sync_cron_secret', true), '') IS NOT NULL
+       THEN 2 ELSE 0 END,
+  'cron: shopify-* jobs exist only when pg_cron and the cron settings are configured'
+);
+
 SELECT * FROM finish();
 ROLLBACK;

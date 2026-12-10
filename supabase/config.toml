@@ -17,6 +17,9 @@ verify_jwt = false
 [functions.shopify-sync-worker]
 verify_jwt = false
 
+[functions.shopify-reconcile]
+verify_jwt = false
+
 # Email function
 [functions.send-receipt-email]
 verify_jwt = false

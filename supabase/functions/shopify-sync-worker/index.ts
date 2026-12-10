@@ -4,7 +4,7 @@
 // or by an admin user from the browser.
 
 import { corsHeaders } from '../_shared/cors.ts'
-import { parseBearer, secretMatches } from '../_shared/shopifySync/auth.ts'
+import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
 import { createShopifyClient } from '../_shared/shopifySync/client.ts'
 import { runWorker } from '../_shared/shopifySync/worker.ts'
@@ -21,27 +21,9 @@ Deno.serve(async (req) => {
     }
 
     try {
-        // Reject a missing or empty token before touching Supabase.
-        const token = parseBearer(req.headers.get('Authorization'))
-        if (!token) return json({ error: 'Unauthorized' }, 401)
-
         const adminClient = createServiceClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
-
-        // An unset or empty secret never matches.
-        let authorised = secretMatches(token, Deno.env.get('SHOPIFY_SYNC_CRON_SECRET'))
-        if (!authorised) {
-            // Admin user JWT, same check as manage-vendor.
-            const { data: { user }, error: authError } = await adminClient.auth.getUser(token)
-            if (!authError && user) {
-                const { data: userData, error: userError } = await adminClient
-                    .from('users')
-                    .select('role')
-                    .eq('id', user.id)
-                    .single()
-                authorised = !userError && userData?.role === 'admin'
-            }
-        }
-        if (!authorised) return json({ error: 'Unauthorized' }, 401)
+        // Cron secret or admin JWT.
+        if (!(await authoriseSyncRequest(req, adminClient))) return json({ error: 'Unauthorized' }, 401)
 
         // Read the config once; the worker reuses it.
         const baseDb = createSyncDb(adminClient)

@@ -38,11 +38,11 @@ function classify(e: unknown): FailKind {
     return 'unknown';
 }
 
-function errorMessage(e: unknown): string {
+export function errorMessage(e: unknown): string {
     return e instanceof Error ? e.message : 'unknown error';
 }
 
-function describeError(e: unknown): string {
+export function describeError(e: unknown): string {
     const message = e instanceof Error ? e.message : 'Unrecognised error';
     const code = e && typeof e === 'object' && 'code' in e ? (e as { code?: unknown }).code : undefined;
     const text = typeof code === 'string' && code ? `[${code}] ${message}` : message;
@@ -56,8 +56,45 @@ function isVoidedError(e: unknown): boolean {
     return /voided/i.test(errorMessage(e));
 }
 
-function logError(what: string, e: unknown): void {
+export function logError(what: string, e: unknown): void {
     console.error(`shopify worker: ${what}:`, errorMessage(e));
+}
+
+export type Alerter = (kind: string, detail: Record<string, unknown>) => Promise<void>;
+
+/** One email per alert kind per run; later alerts of that kind are still recorded. Never throws. */
+export function makeAlerter(deps: WorkerDeps): Alerter {
+    const emailed = new Set<string>();
+    return async (kind, detail) => {
+        const skipEmail = emailed.has(kind);
+        emailed.add(kind);
+        try {
+            await raiseAlert(deps.alerts, kind, detail, { skipEmail });
+        } catch (e) {
+            logError(`could not raise ${kind} alert`, e);
+        }
+    };
+}
+
+/**
+ * Verifies the granted scopes. Returns true when they are exactly the allowed ones.
+ * On unexpected scopes: raises scope_check_failed, pauses the sync and returns false.
+ * Any other error is rethrown.
+ */
+export async function checkScopesOrPause(deps: WorkerDeps, alert: Alerter): Promise<boolean> {
+    try {
+        await deps.shopify.assertScopes();
+        return true;
+    } catch (e) {
+        if (!(e instanceof ShopifyScopeError)) throw e;
+        await alert('scope_check_failed', { message: describeError(e) });
+        try {
+            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: 'Unexpected Shopify permissions' });
+        } catch (pauseErr) {
+            logError('could not pause sync', pauseErr);
+        }
+        return false;
+    }
 }
 
 export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
@@ -67,17 +104,7 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
     if (!config) return { ...result, skipped: 'no_config' };
     if (config.syncPaused) return { ...result, skipped: 'paused' };
 
-    // One email per alert kind per run; later alerts of that kind are still recorded.
-    const emailed = new Set<string>();
-    async function alert(kind: string, detail: Record<string, unknown>): Promise<void> {
-        const skipEmail = emailed.has(kind);
-        emailed.add(kind);
-        try {
-            await raiseAlert(deps.alerts, kind, detail, { skipEmail });
-        } catch (e) {
-            logError(`could not raise ${kind} alert`, e);
-        }
-    }
+    const alert = makeAlerter(deps);
 
     let firstError: string | null = null;
     function recordError(what: string, e: unknown): void {
@@ -86,18 +113,7 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
         logError(what, e);
     }
 
-    try {
-        await deps.shopify.assertScopes();
-    } catch (e) {
-        if (!(e instanceof ShopifyScopeError)) throw e;
-        await alert('scope_check_failed', { message: describeError(e) });
-        try {
-            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: 'Unexpected Shopify permissions' });
-        } catch (pauseErr) {
-            logError('could not pause sync', pauseErr);
-        }
-        return { ...result, skipped: 'scope' };
-    }
+    if (!(await checkScopesOrPause(deps, alert))) return { ...result, skipped: 'scope' };
 
     // Hands an unsent claim back so it is not stranded as `sending` (which the database
     // would later requeue with the unknown-outcome flag although nothing was sent).
