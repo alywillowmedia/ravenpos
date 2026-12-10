@@ -23,7 +23,7 @@ import { useToast } from '../contexts/ToastContext';
 import { formatCurrency } from '../lib/utils';
 import { getAppliedCompareAtPrice } from '../lib/itemPricing';
 import type { Item, ItemInput } from '../types';
-import type { QUANTITY_ADJUST_FIELD } from '../lib/syncedQuantity';
+import { remainingStagedChanges, type QUANTITY_ADJUST_FIELD } from '../lib/syncedQuantity';
 
 function formatAddedDate(value: string): string {
     const date = new Date(value);
@@ -140,6 +140,9 @@ export function Inventory() {
     const handleUpdate = async (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => {
         if (!editItem) return { error: 'No item' };
         const result = await updateItem(editItem.id, data, { quantityDelta: options?.quantityDelta, reason: 'manual_edit' });
+        if (!result.error && result.note) {
+            toast.warning('Count updated', result.note);
+        }
         if (!result.error) {
             setEditItem(null);
             setIsEditItemDirty(false);
@@ -288,6 +291,7 @@ export function Inventory() {
     }, []);
 
     const handleConfirmChanges = useCallback(async () => {
+        if (isSaving) return;
         setIsSaving(true);
         const updates = bulkEdit.prepareUpdates();
         const result = await updateItems(updates);
@@ -301,11 +305,21 @@ export function Inventory() {
             bulkEdit.toggleBulkEditMode();
             setSummaryRefreshKey((key) => key + 1);
             toast.success('Bulk changes saved', `${updates.length} product update${updates.length === 1 ? '' : 's'} applied.`);
+            if (result.notes.length > 0) {
+                toast.warning('Some counts need attention', result.notes.slice(0, 2).join(' • '));
+            }
         } else {
             console.error('Bulk update errors:', result.errors);
-            toast.error('Some updates failed', result.errors.slice(0, 2).join(' • '));
+            // Keep staged only what did not happen, so Confirm again cannot resend an adjustment that was applied.
+            const remaining = remainingStagedChanges(bulkEdit.getAllStagedChanges(), result.outcomes);
+            bulkEdit.replaceStagedChanges(remaining);
+            const saved = updates.length - remaining.size;
+            toast.error(
+                `${saved} of ${updates.length} saved, ${remaining.size} remain`,
+                [...result.errors.slice(0, 2), ...result.notes.slice(0, 1)].join(' • ')
+            );
         }
-    }, [bulkEdit, toast, updateItems]);
+    }, [bulkEdit, isSaving, toast, updateItems]);
 
     const handleCancelBulkEdit = useCallback(() => {
         if (bulkEdit.hasChanges) {

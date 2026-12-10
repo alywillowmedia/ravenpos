@@ -17,9 +17,11 @@ import { Card, CardContent } from '../../components/ui/Card';
 import { InventoryDiscountsTab } from '../../components/inventory/InventoryDiscountsTab';
 import { getAppliedCompareAtPrice } from '../../lib/itemPricing';
 import type { Item, ItemInput } from '../../types';
+import { useToast } from '../../contexts/ToastContext';
 
 export function VendorInventory() {
     const { userRecord } = useAuth();
+    const toast = useToast();
     const { items, isLoading, createItem, createItems, updateItem, deleteItem } = useInventory(userRecord?.consignor_id || undefined);
     const { consignors } = useConsignors();
     const { getCategoryNames } = useCategories();
@@ -54,6 +56,9 @@ export function VendorInventory() {
     const handleUpdateItem = async (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => {
         if (!editingItem) return { error: 'No item' };
         const result = await updateItem(editingItem.id, data, { quantityDelta: options?.quantityDelta, reason: 'manual_edit' });
+        if (!result.error && result.note) {
+            toast.warning('Count updated', result.note);
+        }
         if (!result.error) {
             setEditingItem(null);
         }

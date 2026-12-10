@@ -6,7 +6,7 @@ import { ImageUpload } from '../ui/ImageUpload';
 import { useCategories } from '../../hooks/useCategories';
 import type { Item , ItemInput } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
-import { buildItemSubmission, isSyncedItem, parseAdjustInput } from '../../lib/syncedQuantity';
+import { buildItemSubmission, isSyncedItem, nextAdjustInput, parseAdjustInput } from '../../lib/syncedQuantity';
 import { SyncedQuantityFields } from '../inventory/SyncedQuantityFields';
 
 interface VendorItemFormProps {
@@ -105,11 +105,10 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
         );
         setIsSubmitting(false);
 
+        // Reset once the save went through; keep what was typed after a failure so it can be retried.
+        setAdjustBy(nextAdjustInput(result, adjustBy));
         if (result.error) {
-            // Keep what was typed so it can be retried.
             setError(result.error);
-        } else {
-            setAdjustBy('0');
         }
     };
 

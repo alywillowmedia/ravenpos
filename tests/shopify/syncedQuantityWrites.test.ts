@@ -5,11 +5,13 @@ import {
     SYNC_STATE_CHANGED_MESSAGE,
     buildItemSubmission,
     parseAdjustInput,
+    nextAdjustInput,
     planItemWrite,
+    remainingStagedChanges,
     sellableItemsFilter,
     splitStagedChanges,
 } from '../../src/lib/syncedQuantity';
-import { runScanBatch } from '../../src/lib/scanInventoryBatch';
+import { runScanBatch, subtractApplied } from '../../src/lib/scanInventoryBatch';
 
 const synced = (quantity: number) => ({ quantity, sync_enabled: true, consignor_id: SHOPIFY_SYNC_CONSIGNOR_ID });
 const plain = (quantity: number) => ({ quantity, sync_enabled: false, consignor_id: SHOPIFY_SYNC_CONSIGNOR_ID });
@@ -151,5 +153,70 @@ describe('runScanBatch', () => {
         });
         expect(result.applied.map((e) => e.id)).toEqual(['b', 'c']);
         expect(result.failed[0].error).toBe('network');
+    });
+});
+
+describe('remainingStagedChanges (what a bulk retry may resend)', () => {
+    const change = (field: string, newValue: unknown) => ({ field, originalValue: null, newValue });
+    const build = () =>
+        new Map([
+            ['r1', new Map([['price', change('price', 5)], ['quantity', change('quantity', 9)]])],
+            ['r2', new Map([['price', change('price', 6)]])],
+            ['r3', new Map([[QUANTITY_ADJUST_FIELD, change(QUANTITY_ADJUST_FIELD, 2)], ['price', change('price', 7)]])],
+        ]);
+    const ok = (id: string, deltaOk: boolean | null = null) => ({ id, fieldsOk: true, deltaOk });
+
+    it('all succeed: nothing stays staged', () => {
+        const left = remainingStagedChanges(build(), [ok('r1'), ok('r2'), ok('r3', true)]);
+        expect(left.size).toBe(0);
+    });
+
+    it('row 2 fails entirely: only row 2 stays staged', () => {
+        const left = remainingStagedChanges(build(), [ok('r1'), { id: 'r2', fieldsOk: false, deltaOk: null }, ok('r3', true)]);
+        expect([...left.keys()]).toEqual(['r2']);
+        expect([...left.get('r2')!.keys()]).toEqual(['price']);
+    });
+
+    it('synced row, adjustment applied but field write failed: fields stay, the delta does not', () => {
+        const left = remainingStagedChanges(build(), [ok('r1'), ok('r2'), { id: 'r3', fieldsOk: false, deltaOk: true }]);
+        expect([...left.keys()]).toEqual(['r3']);
+        expect([...left.get('r3')!.keys()]).toEqual(['price']);
+    });
+
+    it('synced row, fields saved but adjustment failed: only the delta stays', () => {
+        const left = remainingStagedChanges(build(), [ok('r1'), ok('r2'), { id: 'r3', fieldsOk: true, deltaOk: false }]);
+        expect([...left.keys()]).toEqual(['r3']);
+        expect([...left.get('r3')!.keys()]).toEqual([QUANTITY_ADJUST_FIELD]);
+    });
+
+    it('rows without an outcome (not attempted) keep everything, and the input map is not mutated', () => {
+        const staged = build();
+        const left = remainingStagedChanges(staged, [ok('r1')]);
+        expect([...left.keys()]).toEqual(['r2', 'r3']);
+        expect(left.get('r3')!.size).toBe(2);
+        expect(staged.size).toBe(3);
+    });
+});
+
+describe('nextAdjustInput', () => {
+    it('resets to 0 once the save went through, keeps the typed value after a failure', () => {
+        expect(nextAdjustInput({ error: null }, '-3')).toBe('0');
+        expect(nextAdjustInput({ error: 'Other changes were saved, but the count was not changed.' }, '-3')).toBe('-3');
+    });
+});
+
+describe('subtractApplied (scan entries edited while a submit ran)', () => {
+    const entry = (id: string, quantityChange: number) => ({ item: { id }, quantityChange });
+
+    it('drops an entry whose applied amount is still its amount', () => {
+        expect(subtractApplied([entry('a', 2), entry('b', 1)], [entry('a', 2)])).toEqual([entry('b', 1)]);
+    });
+
+    it('keeps the difference when the amount grew after it was applied', () => {
+        expect(subtractApplied([entry('a', 5)], [entry('a', 2)])).toEqual([entry('a', 3)]);
+    });
+
+    it('leaves unapplied entries alone', () => {
+        expect(subtractApplied([entry('a', 2)], [])).toEqual([entry('a', 2)]);
     });
 });

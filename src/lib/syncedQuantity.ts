@@ -166,3 +166,47 @@ export function splitStagedChanges(
 export function sellableItemsFilter(): string {
     return `quantity.gt.0,and(sync_enabled.eq.true,consignor_id.eq.${SHOPIFY_SYNC_CONSIGNOR_ID})`;
 }
+
+// ---------------------------------------------------------------------------
+// Partial bulk saves: a retry may only resend what did not happen.
+// ---------------------------------------------------------------------------
+
+/** What a bulk update actually did for one row. `deltaOk` is null when no adjustment was requested. */
+export interface ItemWriteOutcome {
+    id: string;
+    fieldsOk: boolean;
+    deltaOk: boolean | null;
+}
+
+/**
+ * Staged bulk-edit changes that remain after these outcomes: field entries go once the field
+ * write succeeded, the typed adjustment goes once it was applied, rows with nothing left are
+ * removed, and rows with no outcome (not attempted) are untouched. The input is not mutated.
+ */
+export function remainingStagedChanges<C extends { field: string }>(
+    staged: Map<string, Map<string, C>>,
+    outcomes: ItemWriteOutcome[]
+): Map<string, Map<string, C>> {
+    const byId = new Map(outcomes.map((outcome) => [outcome.id, outcome]));
+    const remaining = new Map<string, Map<string, C>>();
+    staged.forEach((changes, itemId) => {
+        const outcome = byId.get(itemId);
+        if (!outcome) {
+            remaining.set(itemId, new Map(changes));
+            return;
+        }
+        const kept = new Map<string, C>();
+        changes.forEach((change, key) => {
+            const isAdjust = change.field === QUANTITY_ADJUST_FIELD;
+            const done = isAdjust ? outcome.deltaOk === true : outcome.fieldsOk;
+            if (!done) kept.set(key, change);
+        });
+        if (kept.size > 0) remaining.set(itemId, kept);
+    });
+    return remaining;
+}
+
+/** The "Adjust by" text after a save: reset once it went through, kept for a retry after a failure. */
+export function nextAdjustInput(result: { error: string | null }, current: string): string {
+    return result.error ? current : '0';
+}

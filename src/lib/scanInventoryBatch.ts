@@ -21,3 +21,24 @@ export async function runScanBatch<T>(
     }
     return { applied, failed };
 }
+
+/**
+ * Removes what was applied from the pending list. An entry whose amount changed while the
+ * submit ran keeps the difference, so nothing applied is repeated and nothing new is lost.
+ */
+export function subtractApplied<E extends { item: { id: string }; quantityChange: number }>(
+    pending: E[],
+    applied: E[]
+): E[] {
+    const appliedById = new Map(applied.map((entry) => [entry.item.id, entry.quantityChange]));
+    const result: E[] = [];
+    for (const entry of pending) {
+        const done = appliedById.get(entry.item.id);
+        if (done === undefined) {
+            result.push(entry);
+        } else if (entry.quantityChange > done) {
+            result.push({ ...entry, quantityChange: entry.quantityChange - done });
+        }
+    }
+    return result;
+}

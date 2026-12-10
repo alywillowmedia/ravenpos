@@ -8,7 +8,7 @@ import { Input } from '../components/ui/Input';
 import { useInventory } from '../hooks/useInventory';
 import { cn } from '../lib/utils';
 import { isSyncedItem } from '../lib/syncedQuantity';
-import { runScanBatch } from '../lib/scanInventoryBatch';
+import { runScanBatch, subtractApplied } from '../lib/scanInventoryBatch';
 import type { Item } from '../types';
 
 type ScanMode = 'add' | 'remove';
@@ -130,8 +130,8 @@ export function ScanInventory() {
                 return result.error;
             });
 
-            const appliedIds = new Set(batch.applied.map((si) => si.item.id));
-            setScannedItems((prev) => prev.filter((si) => !appliedIds.has(si.item.id)));
+            // Drop what was applied (an entry whose amount changed meanwhile keeps the difference).
+            setScannedItems((prev) => subtractApplied(prev, batch.applied));
 
             const appliedUnits = batch.applied.reduce((sum, si) => sum + si.quantityChange, 0);
             if (batch.failed.length === 0) {
@@ -173,12 +173,13 @@ export function ScanInventory() {
                                 value={scanInput}
                                 onChange={(e) => setScanInput(e.target.value)}
                                 onKeyDown={handleKeyDown}
+                                disabled={isSubmitting}
                                 placeholder="Scan a barcode or enter a SKU"
                                 aria-label="Scan a barcode or enter a SKU"
                                 autoComplete="off"
                             />
                         </div>
-                        <Button size="lg" variant="secondary" onClick={handleScan} disabled={!scanInput.trim()}>
+                        <Button size="lg" variant="secondary" onClick={handleScan} disabled={!scanInput.trim() || isSubmitting}>
                             Add to list
                         </Button>
                     </div>
@@ -274,7 +275,7 @@ export function ScanInventory() {
                                                             <StepperButton
                                                                 label={`Decrease quantity for ${si.item.name}`}
                                                                 onClick={() => updateQuantityChange(index, si.quantityChange - 1)}
-                                                                disabled={si.quantityChange <= 1}
+                                                                disabled={si.quantityChange <= 1 || isSubmitting}
                                                             >
                                                                 <Minus className="h-4 w-4" aria-hidden="true" />
                                                             </StepperButton>
@@ -285,10 +286,12 @@ export function ScanInventory() {
                                                                 className="w-10 bg-transparent text-center text-sm font-semibold tabular-nums text-[var(--color-foreground)] outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
                                                                 min="1"
                                                                 aria-label={`Quantity for ${si.item.name}`}
+                                                                disabled={isSubmitting}
                                                             />
                                                             <StepperButton
                                                                 label={`Increase quantity for ${si.item.name}`}
                                                                 onClick={() => updateQuantityChange(index, si.quantityChange + 1)}
+                                                                disabled={isSubmitting}
                                                             >
                                                                 <Plus className="h-4 w-4" aria-hidden="true" />
                                                             </StepperButton>
@@ -304,6 +307,7 @@ export function ScanInventory() {
                                                         <button
                                                             type="button"
                                                             onClick={() => removeScannedItem(index)}
+                                                            disabled={isSubmitting}
                                                             className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-[var(--color-muted)] transition-colors hover:bg-[var(--color-danger-bg)] hover:text-[var(--color-danger)]"
                                                             aria-label={`Remove ${si.item.name} from list`}
                                                         >

@@ -44,6 +44,7 @@ export interface UseBulkEditReturn {
     }>;
     hasItemChanges: (itemId: string) => boolean;
     clearChanges: () => void;
+    replaceStagedChanges: (next: Map<string, Map<string, StagedChange>>) => void;
     discardItemChanges: (itemId: string) => void;
 
     // Prepare updates for commit
@@ -243,6 +244,10 @@ export function useBulkEdit(): UseBulkEditReturn {
         }));
     }, []);
 
+    const replaceStagedChanges = useCallback((next: Map<string, Map<string, StagedChange>>) => {
+        setState((prev) => ({ ...prev, stagedChanges: next }));
+    }, []);
+
     const discardItemChanges = useCallback((itemId: string) => {
         setState((prev) => {
             const newChanges = new Map(prev.stagedChanges);
@@ -292,6 +297,7 @@ export function useBulkEdit(): UseBulkEditReturn {
         getChangeSummary,
         hasItemChanges,
         clearChanges,
+        replaceStagedChanges,
         discardItemChanges,
 
         // Prepare updates
@@ -315,6 +321,7 @@ export function useBulkEdit(): UseBulkEditReturn {
         getChangeSummary,
         hasItemChanges,
         clearChanges,
+        replaceStagedChanges,
         discardItemChanges,
         prepareUpdates,
     ]);

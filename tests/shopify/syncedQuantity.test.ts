@@ -326,6 +326,21 @@ describe('the client never writes Shopify sync fields to items', () => {
         expect(offenders).toEqual([]);
     });
 
+    it('every item write payload is a literal or a variable typed as ItemInput (so the type rejects sync fields)', () => {
+        const offenders: string[] = [];
+        for (const file of srcFiles) {
+            const text = read(file);
+            for (const raw of itemWritePayloads(text)) {
+                const payload = raw.trim();
+                if (payload.startsWith('{') || payload.startsWith('[')) continue;
+                const typedVariable = new RegExp(`const ${payload.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:[^=]*ItemInput`).test(text);
+                const plannedFields = payload === 'plan.fields' && text.includes('planItemWrite(');
+                if (!typedVariable && !plannedFields) offenders.push(`${relative(REPO, file)}: ${payload}`);
+            }
+        }
+        expect(offenders).toEqual([]);
+    });
+
     it('ItemInput rejects every sync field at compile time', () => {
         const guard = read(join(SRC, 'types', 'itemInputGuard.ts'));
         for (const key of SYNC_KEYS) {

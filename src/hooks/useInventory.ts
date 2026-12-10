@@ -10,6 +10,7 @@ import {
     describeAdjustError,
     isSyncedItem,
     planItemWrite,
+    type ItemWriteOutcome,
     type QuantityAdjustReason,
     type SyncedQuantityItem,
 } from '../lib/syncedQuantity';
@@ -592,7 +593,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 	        try {
 	            await verifyActiveConsignorIds(inputs.map((input) => input.consignor_id));
 
-	            const itemsToInsert = inputs.map((input) => {
+	            const itemsToInsert: Partial<ItemInput>[] = inputs.map((input) => {
                 const itemQuantity = input.quantity ?? 1;
                 return {
                     consignor_id: input.consignor_id,
@@ -679,6 +680,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
             const quantityChanged = updates.quantity !== undefined &&
                 currentItem &&
+                !isSyncedItem(currentItem) &&
                 updates.quantity !== currentItem.quantity;
 
             // If quantity is increasing, add the difference to qty_unlabeled (new stock needs labels)
@@ -728,6 +730,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
             if (updateError) throw updateError;
 
             let savedItem = data as Item;
+            let note: string | undefined;
             if (plan.droppedQuantity) {
                 // A synced item was given an absolute count with no typed adjustment.
                 setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
@@ -748,7 +751,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                     const unlabeled = (savedItem.qty_unlabeled || 0) + plan.delta;
                     const { error: labelError } = await supabase.from('items').update({ qty_unlabeled: unlabeled }).eq('id', id);
                     if (labelError) {
-                        console.warn('Count adjusted but unlabeled count not updated for item:', id);
+                        note = 'The count was changed, but the unlabeled count was not updated.';
                     } else {
                         savedItem = { ...savedItem, qty_unlabeled: unlabeled };
                     }
@@ -757,7 +760,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
             setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
 
-            return { data: savedItem, error: null };
+            return { data: savedItem, error: null, note };
         } catch (err) {
             const message = formatSupabaseError(err, 'Failed to update item');
             return { data: null, error: describeAdjustError({ message }) };
@@ -889,8 +892,10 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
     // Batch update multiple items at once (for bulk edit)
     const updateItems = async (
         updates: Array<{ id: string; changes: Partial<ItemInput>; quantityDelta?: number }>
-    ): Promise<{ success: boolean; errors: string[] }> => {
+    ): Promise<{ success: boolean; errors: string[]; outcomes: ItemWriteOutcome[]; notes: string[] }> => {
         const errors: string[] = [];
+        const notes: string[] = [];
+        const outcomes: ItemWriteOutcome[] = [];
         let originalItems = [...items];
 
         try {
@@ -931,6 +936,9 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
             // Process updates in parallel batches
             const updatePromises = updates.map(async ({ id, changes, quantityDelta }) => {
+                // What this row actually did, so a retry resends only what did not happen.
+                const outcome: ItemWriteOutcome = { id, fieldsOk: false, deltaOk: quantityDelta === undefined ? null : false };
+                outcomes.push(outcome);
                 try {
                     const currentItem = originalItems.find((i) => i.id === id);
                     if (!currentItem && quantityDelta !== undefined) {
@@ -972,6 +980,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                             throw updateError;
                         }
                     }
+                    outcome.fieldsOk = true;
 
                     if (plan.droppedQuantity) {
                         throw new Error(countNotChangedMessage(SYNC_STATE_CHANGED_MESSAGE));
@@ -982,13 +991,14 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                         if (adjustment.error) {
                             throw new Error(countNotChangedMessage(adjustment.error));
                         }
+                        outcome.deltaOk = true;
                         if (plan.delta > 0 && currentItem) {
                             const { error: labelError } = await supabase
                                 .from('items')
                                 .update({ qty_unlabeled: (currentItem.qty_unlabeled || 0) + plan.delta })
                                 .eq('id', id);
                             if (labelError) {
-                                console.warn('Count adjusted but unlabeled count not updated for item:', id);
+                                notes.push(`${currentItem.name}: the count was changed, but the unlabeled count was not updated.`);
                             }
                         }
                     }
@@ -1003,13 +1013,15 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
             // Refresh to get latest data with joined consignor info
             await fetchItems();
 
-            return { success: errors.length === 0, errors };
+            return { success: errors.length === 0, errors, outcomes, notes };
         } catch (err) {
             // Rollback on catastrophic failure
             setItems(originalItems);
             return {
                 success: false,
                 errors: [formatSupabaseError(err, 'Bulk update failed')],
+                outcomes,
+                notes,
             };
         }
     };

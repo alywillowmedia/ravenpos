@@ -5,7 +5,7 @@ import { Button } from '../ui/Button';
 import { ImageUpload } from '../ui/ImageUpload';
 import type { Consignor, Item , ItemInput } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
-import { buildItemSubmission, isSyncedItem, parseAdjustInput } from '../../lib/syncedQuantity';
+import { buildItemSubmission, isSyncedItem, nextAdjustInput, parseAdjustInput } from '../../lib/syncedQuantity';
 import { SyncedQuantityFields } from './SyncedQuantityFields';
 
 interface ItemFormProps {
@@ -119,11 +119,10 @@ export function ItemForm({
         );
         setIsSubmitting(false);
 
+        // Reset once the save went through; keep what was typed after a failure so it can be retried.
+        setAdjustBy(nextAdjustInput(result, adjustBy));
         if (result.error) {
-            // Keep what was typed so it can be retried.
             setError(result.error);
-        } else {
-            setAdjustBy('0');
         }
     };
 
