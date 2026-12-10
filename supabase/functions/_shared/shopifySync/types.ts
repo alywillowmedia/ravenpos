@@ -71,3 +71,27 @@ export class ShopifyIdempotencyError extends Error {
 }
 
 export type AllowedOperation = (typeof ALLOWED_OPERATIONS)[number];
+
+/** Database access injected into the worker and alert modules (service role in production). */
+export type SyncDb = {
+    rpc<T>(fn: string, args?: Record<string, unknown>): Promise<T>;
+    insert(table: string, row: Record<string, unknown>): Promise<void>;
+    getConfig(): Promise<{
+        storeName: string;
+        locationId: string;
+        consignorId: string;
+        syncPaused: boolean;
+        webhookSubscriptionId: string | null;
+    } | null>;
+};
+
+/** A row handed out by claim_shopify_outbox. */
+export type OutboxRow = {
+    id: string;
+    item_id: string | null;
+    shopify_inventory_item_id: string;
+    delta: number;
+    claimed_at: string | null;
+    attempts: number;
+    reason: string | null;
+};
