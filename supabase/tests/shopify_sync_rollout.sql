@@ -18,6 +18,13 @@ SELECT * FROM no_plan();
 \set rr 'c5000000-0000-0000-0000-000000000017'
 \set q1 'c5000000-0000-0000-0000-000000000018'
 \set q2 'c5000000-0000-0000-0000-000000000019'
+\set sa 'c5000000-0000-0000-0000-000000000031'
+\set sb 'c5000000-0000-0000-0000-000000000032'
+\set ru 'c5000000-0000-0000-0000-000000000033'
+\set rn 'c5000000-0000-0000-0000-000000000034'
+\set rs 'c5000000-0000-0000-0000-000000000035'
+\set rh 'c5000000-0000-0000-0000-000000000036'
+\set rf 'c5000000-0000-0000-0000-000000000037'
 \set admin_id 'c5000000-0000-0000-0000-000000000021'
 
 -- Shared-database hygiene (rolled back).
@@ -344,11 +351,15 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'ro'), 3, 'other vendor
 SELECT is((SELECT updated_at FROM public.items WHERE id = :'rd'), '2020-01-01 00:00:00+00'::timestamptz, 'item outside the batch updated_at unchanged');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'rd'), 6, 'item outside the batch quantity unchanged');
 
--- Restoring the same batch again is harmless: nothing changes, no second alert.
+-- Restoring the same batch again is harmless: nothing changes; it still raises its own alert.
 SELECT public.restore_shopify_sync_snapshot(:'batch'::uuid, FALSE) AS res1b \gset
 SELECT is((:'res1b'::jsonb)->>'restored', '0', 'second restore of the same batch restores nothing');
-SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts WHERE kind = 'sync_paused' AND detail->>'reason' LIKE 'Snapshot restore of%'), 1,
-  'restore while already paused inserts no second alert');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts
+           WHERE kind = 'sync_paused' AND detail->>'batch_id' = :'batch'), 2,
+  'restore while already paused still inserts its own alert');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts
+           WHERE kind = 'sync_paused' AND detail->>'batch_id' = :'batch' AND detail->>'pre_restore_batch_id' = :'pre1'), 1,
+  'the alert names both batch ids');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'rc'), 7, 'second restore leaves the never-synced item alone');
 
 -- ---------------------------------------------------------------------------
@@ -460,7 +471,7 @@ SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'rr'
   'the claimed row is the pending reversal of the unlinked item');
 SELECT (public.complete_shopify_outbox(
   (SELECT id FROM public.shopify_outbox WHERE item_id = :'rr' AND delta = 1 AND status = 'sending'), 12, now()))->>'outcome' AS comp \gset
-SELECT ok(:'comp' IN ('unknown_item', 'not_enabled'), 'completing a reversal row of an unlinked item changes nothing and does not error');
+SELECT is(:'comp'::text, 'unknown_item'::text,'completing a reversal row of an unlinked item reports unknown_item and does not error');
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'rr' AND delta = 1 AND status = 'sent'), 1, 'reversal row is sent');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'rr'), 12, 'completing the reversal left the quantity alone');
 
@@ -496,6 +507,114 @@ SELECT throws_ok(
   'P0001', 'Restore conflicts with another item linked to the same Shopify variant',
   'restore is refused when another item holds an id it would assign');
 SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'q1'), NULL, 'refused restore changed nothing');
+
+-- ---------------------------------------------------------------------------
+-- Restore: two items that swapped Shopify ids are restored without a unique violation.
+-- ---------------------------------------------------------------------------
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, shopify_product_id, shopify_variant_id, shopify_inventory_item_id) VALUES
+  (:'sa', :'aly', 'SHOPTEST-SA', 'Swap A', 5, 1, 'p-SA', 'v-SA', 'inv-SA'),
+  (:'sb', :'aly', 'SHOPTEST-SB', 'Swap B', 5, 1, 'p-SB', 'v-SB', 'inv-SB');
+SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batch4 \gset
+UPDATE public.items SET shopify_product_id = NULL, shopify_variant_id = NULL, shopify_inventory_item_id = NULL
+WHERE id IN (:'sa', :'sb');
+UPDATE public.items SET shopify_product_id = 'p-SB', shopify_variant_id = 'v-SB', shopify_inventory_item_id = 'inv-SB' WHERE id = :'sa';
+UPDATE public.items SET shopify_product_id = 'p-SA', shopify_variant_id = 'v-SA', shopify_inventory_item_id = 'inv-SA' WHERE id = :'sb';
+SELECT public.restore_shopify_sync_snapshot(:'batch4'::uuid, FALSE) AS res4 \gset
+SELECT is((:'res4'::jsonb)->>'restored', '2', 'restore of swapped ids restores both items');
+SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'sa'), 'inv-SA', 'swap: sa has its own id back');
+SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'sb'), 'inv-SB', 'swap: sb has its own id back');
+
+-- ---------------------------------------------------------------------------
+-- Relinked item: rows aimed at a previous link are not folded into the new link.
+-- ---------------------------------------------------------------------------
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  (:'ru', :'aly', 'SHOPTEST-U1', 'Undo ru', 5, 10),
+  (:'rn', :'aly', 'SHOPTEST-U2', 'Undo rn', 5, 10),
+  (:'rs', :'aly', 'SHOPTEST-U3', 'Undo rs', 5, 10),
+  (:'rh', :'aly', 'SHOPTEST-U4', 'Undo rh', 5, 10),
+  (:'rf', :'aly', 'SHOPTEST-U5', 'Relink rf', 5, 3);
+SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batchu \gset
+SELECT is(public.link_shopify_items(:'batchu'::uuid, jsonb_build_array(
+  jsonb_build_object('item_id', :'ru', 'shopify_product_id', 'p-U1', 'shopify_variant_id', 'v-U1', 'shopify_inventory_item_id', 'inv-U1'),
+  jsonb_build_object('item_id', :'rn', 'shopify_product_id', 'p-U2', 'shopify_variant_id', 'v-U2', 'shopify_inventory_item_id', 'inv-U2'),
+  jsonb_build_object('item_id', :'rs', 'shopify_product_id', 'p-U3', 'shopify_variant_id', 'v-U3', 'shopify_inventory_item_id', 'inv-U3'),
+  jsonb_build_object('item_id', :'rh', 'shopify_product_id', 'p-U4', 'shopify_variant_id', 'v-U4', 'shopify_inventory_item_id', 'inv-U4'),
+  jsonb_build_object('item_id', :'rf', 'shopify_product_id', 'p-NEW', 'shopify_variant_id', 'v-NEW', 'shopify_inventory_item_id', 'inv-NEW'))),
+  5, 'undo fixtures linked');
+
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, reason) VALUES
+  ('c5000000-0000-0000-0000-0000000000b1', :'rf', 'inv-OLD', 1, 'pending', 'reversal');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, reason, attempts, claimed_at, first_attempt_at) VALUES
+  ('c5000000-0000-0000-0000-0000000000b2', :'rf', 'inv-OLD', 1, 'sending', 'reversal', 1, now(), now());
+SELECT is((public.enable_shopify_item_sync(:'rf'::uuid, 5, now()))->>'outcome', 'applied', 'enable on a relinked item is not deferred by a row for the old link');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'rf'), 5, 'a reversal row for the previous link is not folded into the new link quantity');
+SELECT is(public.shopify_undelivered_delta(:'rf'::uuid), 0, 'undelivered delta counts only rows of the current link');
+SELECT is((public.apply_shopify_inventory_level('inv-NEW', 6, now(), 'webhook'))->>'outcome', 'applied', 'a webhook is not deferred by a sending row of the old link');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'rf'), 6, 'webhook quantity ignores the old-link row');
+DELETE FROM public.shopify_outbox WHERE id IN ('c5000000-0000-0000-0000-0000000000b1', 'c5000000-0000-0000-0000-0000000000b2');
+
+-- ---------------------------------------------------------------------------
+-- A voiding restore can be undone: the voided rows come back.
+-- ---------------------------------------------------------------------------
+SELECT is((public.enable_shopify_item_sync(:'ru'::uuid, 42, now()))->>'outcome', 'applied', 'ru enabled at 42');
+SELECT is((public.enable_shopify_item_sync(:'rn'::uuid, 20, now()))->>'outcome', 'applied', 'rn enabled');
+SELECT is((public.enable_shopify_item_sync(:'rs'::uuid, 20, now()))->>'outcome', 'applied', 'rs enabled');
+SELECT is((public.enable_shopify_item_sync(:'rh'::uuid, 20, now()))->>'outcome', 'applied', 'rh enabled');
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
+SELECT is(public.adjust_synced_item_quantity(:'ru'::uuid, -1, 'scan'), 41, 'ru adjusted to 41');
+SELECT is(public.adjust_synced_item_quantity(:'rh'::uuid, -1, 'scan'), 19, 'rh adjusted to 19');
+RESET ROLE;
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, had_unknown_outcome) VALUES
+  ('c5000000-0000-0000-0000-0000000000b3', :'rn', 'inv-U2', -1, 'needs_review', TRUE);
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, attempts, claimed_at, first_attempt_at, had_unknown_outcome) VALUES
+  ('c5000000-0000-0000-0000-0000000000b4', :'rs', 'inv-U3', -1, 'sending', 1, now() - interval '3 minutes', now() - interval '3 minutes', FALSE);
+
+-- A row voided by hand records where it came from.
+SELECT lives_ok(format($f$SELECT public.void_shopify_outbox(%L::uuid)$f$,
+  (SELECT id FROM public.shopify_outbox WHERE item_id = :'rh' AND status = 'pending')), 'rh row voided by hand');
+SELECT is((SELECT voided_from_status FROM public.shopify_outbox WHERE item_id = :'rh'), 'pending', 'void_shopify_outbox records voided_from_status');
+SELECT is((SELECT voided_at IS NOT NULL FROM public.shopify_outbox WHERE item_id = :'rh'), TRUE, 'void_shopify_outbox records voided_at');
+SELECT is((SELECT voided_by_restore_batch FROM public.shopify_outbox WHERE item_id = :'rh'), NULL, 'a hand-voided row has no restore batch');
+
+SELECT is(public.shopify_undelivered_delta(:'ru'::uuid), -1, 'ru has -1 undelivered before the restore');
+SELECT public.restore_shopify_sync_snapshot(:'batchu'::uuid, TRUE) AS res6 \gset
+SELECT (:'res6'::jsonb)->>'pre_restore_batch_id' AS pre6 \gset
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE voided_by_restore_batch = :'pre6'),
+  ((:'res6'::jsonb)->>'voided')::int, 'restore reports the rows it voided');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE item_id = :'ru'), 'voided', 'restore voided the ru row');
+SELECT is((SELECT voided_from_status FROM public.shopify_outbox WHERE item_id = :'ru'), 'pending', 'ru row remembers it was pending');
+SELECT is((SELECT voided_by_restore_batch::text FROM public.shopify_outbox WHERE item_id = :'ru'), :'pre6', 'ru row remembers the pre-restore batch');
+SELECT is((SELECT voided_from_status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b3'), 'needs_review', 'needs_review row remembers its status');
+-- B: a stale sending row is requeued by housekeeping first, then voided; unknown outcome kept.
+SELECT is((SELECT status || '/' || voided_from_status || '/' || had_unknown_outcome::text FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b4'),
+  'voided/pending/true', 'a stale sending row is voided as pending with its unknown outcome preserved');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'ru'), 10, 'ru quantity restored');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'ru'), FALSE, 'ru disabled by the restore');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE item_id = :'rh'), 'voided', 'hand-voided row stays voided');
+
+-- Undo: restoring the pre-restore batch brings back state AND rows.
+SELECT public.restore_shopify_sync_snapshot(:'pre6'::uuid, FALSE) AS res7 \gset
+SELECT is((:'res7'::jsonb)->>'unvoided', '3', 'undo un-voids the three rows the restore voided for these items');
+SELECT is((:'res7'::jsonb)->>'voided', '0', 'undo without void voids nothing');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'ru'), 41, 'undo: ru quantity is back at 41');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'ru'), TRUE, 'undo: ru is synced again');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE item_id = :'ru'), 'pending', 'undo: the -1 row is pending again');
+SELECT is(public.shopify_undelivered_delta(:'ru'::uuid), -1, 'undo: undelivered delta is -1 again');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'ru'),
+  (SELECT shopify_available FROM public.items WHERE id = :'ru') + public.shopify_undelivered_delta(:'ru'::uuid),
+  'undo: invariant quantity = available + undelivered holds (41 = 42 + -1)');
+SELECT is((SELECT voided_from_status || voided_at::text || voided_by_restore_batch::text FROM public.shopify_outbox WHERE item_id = :'ru'), NULL, 'undo clears the voided columns');
+SELECT is((SELECT next_attempt_at <= now() FROM public.shopify_outbox WHERE item_id = :'ru'), TRUE, 'un-voided row is due');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b3'), 'needs_review', 'undo: needs_review row is back as needs_review');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b4'), 'pending', 'undo: the stale sending row comes back as pending');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE item_id = :'rh'), 'voided', 'undo does not un-void a row that was voided by hand');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000d3'), 'voided',
+  'undo does not un-void rows of items it did not restore (rd)');
+-- Keep later claim assertions simple: clear the rows that are claimable again.
+SELECT lives_ok(format($f$SELECT public.void_shopify_outbox(%L::uuid)$f$, (SELECT id FROM public.shopify_outbox WHERE item_id = :'ru' AND status = 'pending')), 'ru row voided by hand');
+SELECT lives_ok($$SELECT public.void_shopify_outbox('c5000000-0000-0000-0000-0000000000b4')$$, 'rs row voided by hand');
 
 -- ---------------------------------------------------------------------------
 -- Positive control: relink, enable, adjust, resume -> the row is claimed.

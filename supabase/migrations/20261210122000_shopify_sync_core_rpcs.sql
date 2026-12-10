@@ -14,10 +14,14 @@ STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT COALESCE(SUM(delta), 0)::integer
-  FROM public.shopify_outbox
-  WHERE item_id = p_item_id
-    AND status IN ('pending', 'failed', 'needs_review');
+  -- Only rows aimed at the item's CURRENT link count: a reversal row for a previous
+  -- link must not be folded into the new link's quantity.
+  SELECT COALESCE(SUM(o.delta), 0)::integer
+  FROM public.shopify_outbox o
+  JOIN public.items i ON i.id = o.item_id
+  WHERE o.item_id = p_item_id
+    AND o.shopify_inventory_item_id = i.shopify_inventory_item_id
+    AND o.status IN ('pending', 'failed', 'needs_review');
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -104,7 +108,8 @@ BEGIN
          COALESCE(SUM(delta) FILTER (WHERE status IN ('pending', 'failed', 'needs_review')), 0)::integer
   INTO v_has_sending, v_undelivered
   FROM public.shopify_outbox
-  WHERE item_id = v_item.id;
+  WHERE item_id = v_item.id
+    AND shopify_inventory_item_id = v_item.shopify_inventory_item_id;
 
   IF v_has_sending AND p_source <> 'worker' THEN
     RETURN jsonb_build_object('outcome', 'deferred');
