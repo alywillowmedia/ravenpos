@@ -1,0 +1,147 @@
+-- Shopify sync quantity paths: stale-write guard, outbox trigger, adjust RPC.
+-- Everything is synthetic and rolled back.
+
+BEGIN;
+CREATE EXTENSION IF NOT EXISTS pgtap WITH SCHEMA extensions;
+SELECT * FROM no_plan();
+
+\set aly '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+\set other 'c1000000-0000-0000-0000-000000000012'
+\set other2 'c1000000-0000-0000-0000-000000000013'
+\set synced 'c2000000-0000-0000-0000-000000000011'
+\set unsynced 'c2000000-0000-0000-0000-000000000012'
+\set other_item 'c2000000-0000-0000-0000-000000000013'
+\set synced_b 'c2000000-0000-0000-0000-000000000014'
+
+INSERT INTO public.consignors (id, consignor_number, name, commission_split, is_active) VALUES
+  (:'other', 'SHOPTEST-QOTHER', 'Shopify Qty Other Vendor', 0.60, TRUE),
+  (:'other2', 'SHOPTEST-QOTHER2', 'Shopify Qty Second Vendor', 0.60, TRUE);
+
+DELETE FROM public.shopify_config;
+INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+VALUES ('shoptest', 'loc-1', :'aly', TRUE);
+
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled, shopify_inventory_item_id) VALUES
+  (:'synced', :'aly', 'SHOPTEST-Q1', 'Qty synced', 10, 10, TRUE, 'inv-A'),
+  (:'synced_b', :'aly', 'SHOPTEST-Q4', 'Qty synced B', 10, 5, TRUE, 'inv-B');
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  (:'unsynced', :'aly', 'SHOPTEST-Q2', 'Qty unsynced', 10, 10),
+  (:'other_item', :'other', 'SHOPTEST-Q3', 'Qty other', 10, 10);
+
+INSERT INTO auth.users (id) VALUES
+  ('c3000000-0000-0000-0000-000000000011'),
+  ('c3000000-0000-0000-0000-000000000012'),
+  ('c3000000-0000-0000-0000-000000000013');
+ALTER TABLE public.users DISABLE TRIGGER USER;
+INSERT INTO public.users (id, email, role, consignor_id, employee_id) VALUES
+  ('c3000000-0000-0000-0000-000000000011', 'admin-shopify-qty@example.test', 'admin', NULL, NULL),
+  ('c3000000-0000-0000-0000-000000000012', 'vendor-shopify-qty@example.test', 'vendor', :'other2', NULL),
+  ('c3000000-0000-0000-0000-000000000013', 'avendor-shopify-qty@example.test', 'vendor', :'aly', NULL);
+ALTER TABLE public.users ENABLE TRIGGER USER;
+
+-- Functions exist.
+SELECT has_function('public', 'kick_shopify_sync_worker', ARRAY[]::text[], 'kick function exists');
+SELECT has_function('public', 'adjust_synced_item_quantity', ARRAY['uuid','integer','text'], 'adjust RPC exists');
+
+-- kick never raises with settings unset.
+SELECT lives_ok($$SELECT public.kick_shopify_sync_worker()$$, 'kick is a silent no-op without settings');
+
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
+
+-- Non-synced items: strict no-op.
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 3 WHERE id = %L$$, :'other_item'),
+  'other vendor quantity write succeeds');
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 3 WHERE id = %L$$, :'unsynced'),
+  'unsynced Alywillow quantity write succeeds');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'no outbox rows for unsynced items');
+
+SET LOCAL ROLE authenticated;
+-- Synced item: absolute writes blocked.
+SELECT throws_ok(format($$UPDATE public.items SET quantity = 12 WHERE id = %L$$, :'synced'),
+  'P0001', 'This item is synced with Shopify. Use an adjustment instead of setting the quantity.',
+  'authenticated absolute quantity write on synced item is blocked');
+SELECT lives_ok(format($$UPDATE public.items SET name = 'x', quantity = 10 WHERE id = %L$$, :'synced'),
+  'unchanged quantity passes the guard');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'no outbox row for unchanged quantity');
+
+-- anon is blocked too (guard fires before any privilege-independent logic).
+SET LOCAL ROLE anon;
+SELECT throws_ok(format($$UPDATE public.items SET quantity = 12 WHERE id = %L$$, :'synced'),
+  NULL, NULL, 'anon cannot write the quantity of a synced item');
+RESET ROLE;
+
+-- Adjust RPC as admin.
+SET LOCAL ROLE authenticated;
+SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, -2, 'scan'), 8, 'admin adjust returns new quantity');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'adjust created exactly one outbox row');
+SELECT is((SELECT delta FROM public.shopify_outbox), -2, 'outbox delta is -2');
+SELECT is((SELECT shopify_inventory_item_id FROM public.shopify_outbox), 'inv-A', 'outbox carries inventory item id');
+SELECT is((SELECT status FROM public.shopify_outbox), 'pending', 'outbox row is pending');
+SELECT is((SELECT item_id FROM public.shopify_outbox), :'synced'::uuid, 'outbox row points at the item');
+
+-- Vendor of another consignor and error cases.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000012', TRUE);
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'synced'),
+  'P0001', 'Not allowed', 'other vendor cannot adjust');
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000013', TRUE);
+SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, 1, 'own vendor'), 9, 'owning vendor can adjust');
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 0, 'x')$$, :'synced'),
+  'P0001', 'Adjustment cannot be zero', 'zero adjustment rejected');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'unsynced'),
+  'P0001', 'Item is not synced with Shopify', 'unsynced item rejected');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 2, 'rejected adjustments queued nothing');
+
+-- anon cannot execute the RPC.
+SELECT is(has_function_privilege('anon', 'public.adjust_synced_item_quantity(uuid,integer,text)', 'EXECUTE'), FALSE,
+  'anon cannot execute the adjust RPC');
+SELECT is(has_function_privilege('authenticated', 'public.adjust_synced_item_quantity(uuid,integer,text)', 'EXECUTE'), TRUE,
+  'authenticated can execute the adjust RPC');
+
+-- Shopify-origin writes do not queue; service role is not blocked by the guard.
+DELETE FROM public.shopify_outbox;
+SET LOCAL ROLE service_role;
+SELECT set_config('ravenpos.sync_origin', 'shopify', TRUE);
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 20 WHERE id = %L$$, :'synced'),
+  'service role can write absolute quantity');
+SELECT set_config('ravenpos.sync_origin', '', TRUE);
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'shopify-origin write queued nothing');
+
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET quantity = 21 WHERE id = %L$$, :'synced'),
+  'service role write without origin allowed');
+RESET ROLE;
+SELECT is((SELECT delta FROM public.shopify_outbox), 1, 'service role write without origin queues a delta');
+DELETE FROM public.shopify_outbox;
+
+-- POS sale RPC queues a -1.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
+SELECT lives_ok(
+  format($$SELECT public.create_pos_sale_with_items(
+    '{"subtotal":10,"tax_amount":0,"total":10,"payment_method":"cash","cash_tendered":10}'::jsonb,
+    jsonb_build_array(jsonb_build_object('item_id', %L, 'consignor_id', %L, 'sku', 'SHOPTEST-Q1',
+      'name', 'Qty synced', 'price', 10, 'quantity', 1, 'commission_split', 0.6)))$$, :'synced', :'aly'),
+  'POS sale of a synced item succeeds');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'sale queued one outbox row');
+SELECT is((SELECT delta FROM public.shopify_outbox), -1, 'sale delta is -1');
+
+-- Deleting a synced item keeps the pending row, detached.
+INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta) VALUES (:'synced_b', 'inv-B', -1);
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$DELETE FROM public.items WHERE id = %L$$, :'synced_b'), 'service role can delete a synced item');
+RESET ROLE;
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE shopify_inventory_item_id = 'inv-B' AND item_id IS NULL), 1,
+  'pending outbox row survives with item_id NULL');
+
+SELECT * FROM finish();
+ROLLBACK;
