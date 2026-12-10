@@ -15,6 +15,19 @@ LANGUAGE plpgsql
 AS $$
 BEGIN
   IF current_user IN ('authenticated', 'anon') THEN
+    -- Legacy flags on another vendor's item (neither side the sync consignor) may always
+    -- be cleared (true -> false, value -> NULL); nothing may be set or changed to a value.
+    IF TG_OP = 'UPDATE'
+       AND OLD.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id()
+       AND NEW.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id()
+       AND NOT (NEW.sync_enabled IS TRUE AND OLD.sync_enabled IS NOT TRUE)
+       AND (NEW.shopify_product_id IS NULL OR NEW.shopify_product_id IS NOT DISTINCT FROM OLD.shopify_product_id)
+       AND (NEW.shopify_variant_id IS NULL OR NEW.shopify_variant_id IS NOT DISTINCT FROM OLD.shopify_variant_id)
+       AND (NEW.shopify_inventory_item_id IS NULL OR NEW.shopify_inventory_item_id IS NOT DISTINCT FROM OLD.shopify_inventory_item_id)
+       AND (NEW.shopify_available IS NULL OR NEW.shopify_available IS NOT DISTINCT FROM OLD.shopify_available)
+       AND (NEW.shopify_level_updated_at IS NULL OR NEW.shopify_level_updated_at IS NOT DISTINCT FROM OLD.shopify_level_updated_at) THEN
+      RETURN NEW;
+    END IF;
     IF TG_OP = 'INSERT' THEN
       IF NEW.sync_enabled IS TRUE
          OR NEW.shopify_product_id IS NOT NULL

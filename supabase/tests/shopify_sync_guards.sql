@@ -307,7 +307,7 @@ SELECT lives_ok(
     VALUES ('shoptest-fn', 'loc-fn', public.shopify_sync_consignor_id(), FALSE)$$,
   'the function value satisfies the shopify_config CHECK'
 );
-SELECT is(has_function_privilege('anon', 'public.shopify_sync_consignor_id()', 'EXECUTE'), FALSE, 'anon cannot execute shopify_sync_consignor_id');
+SELECT is(has_function_privilege('public', 'public.shopify_sync_consignor_id()', 'EXECUTE'), FALSE, 'PUBLIC has no implicit EXECUTE on shopify_sync_consignor_id');
 SELECT is(has_function_privilege('authenticated', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'authenticated can execute shopify_sync_consignor_id');
 SELECT is(has_function_privilege('service_role', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'service_role can execute shopify_sync_consignor_id');
 
@@ -406,6 +406,185 @@ SELECT lives_ok(
 SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'legacy_item'::uuid), 'inv-restore-x',
   'restore left the legacy row''s ids as they were');
 SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'legacy_item'::uuid), TRUE, 'legacy flags are untouched');
+
+-- ---------------------------------------------------------------------------
+-- Task 10b fix round 1.
+-- ---------------------------------------------------------------------------
+\set other_b 'c1000000-0000-0000-0000-000000000003'
+\set leg2 'c2000000-0000-0000-0000-000000000020'
+\set leg3 'c2000000-0000-0000-0000-000000000021'
+\set plain_other 'c2000000-0000-0000-0000-000000000022'
+\set leg4 'c2000000-0000-0000-0000-000000000023'
+
+INSERT INTO public.consignors (id, consignor_number, name, commission_split, is_active)
+VALUES (:'other_b', 'SHOPTEST-OTHERB', 'Shopify Test Other Vendor B', 0.60, TRUE);
+INSERT INTO auth.users (id) VALUES ('c3000000-0000-0000-0000-000000000004');
+ALTER TABLE public.users DISABLE TRIGGER USER;
+INSERT INTO public.users (id, email, role, consignor_id, employee_id) VALUES
+  ('c3000000-0000-0000-0000-000000000004', 'othervendor-shopify-guard@example.test', 'vendor', :'other', NULL);
+ALTER TABLE public.users ENABLE TRIGGER USER;
+
+-- Privileges: every client role needs EXECUTE (the item triggers are not SECURITY DEFINER).
+SELECT is(has_function_privilege('anon', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'anon can execute shopify_sync_consignor_id');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'authenticated can execute shopify_sync_consignor_id (fix round)');
+SELECT is(has_function_privilege('service_role', 'public.shopify_sync_consignor_id()', 'EXECUTE'), TRUE, 'service_role can execute shopify_sync_consignor_id (fix round)');
+SELECT is((SELECT proconfig::text FROM pg_proc WHERE oid = 'public.shopify_sync_consignor_id()'::regprocedure),
+  '{"search_path=\"\""}', 'shopify_sync_consignor_id pins an empty search_path');
+
+-- anon update of a plain item: the item triggers must plan and run without a permission error.
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity)
+VALUES (:'plain_other', :'other', 'SHOPTEST-P1', 'Plain other', 10, 1);
+DISCARD PLANS;
+SET LOCAL ROLE anon;
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Plain other anon' WHERE id = %L$$, :'plain_other'),
+  'anon update of an unsynced item is not rejected by the guards (no permission error)'
+);
+RESET ROLE;
+
+-- Seed legacy-flagged rows of other vendors.
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
+                          shopify_product_id, shopify_variant_id, shopify_inventory_item_id) VALUES
+  (:'leg2', :'other', 'SHOPTEST-L2', 'Legacy 2', 10, 5, TRUE, 'p2', 'v2', 'inv-l2'),
+  (:'leg3', :'other', 'SHOPTEST-L3', 'Legacy 3', 10, 5, TRUE, 'p3', 'v3', 'inv-l3'),
+  (:'leg4', :'other', 'SHOPTEST-L4', 'Legacy 4', 10, 5, TRUE, 'p4', 'v4', 'inv-l4');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+
+SELECT lives_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'other_b', :'leg2'),
+  'a legacy-flagged item can move from one non-sync vendor to another'
+);
+SELECT lives_ok(
+  format($$UPDATE public.items SET sync_enabled = FALSE WHERE id = %L$$, :'leg2'),
+  'clearing sync_enabled alone on a legacy-flagged item succeeds (client role)'
+);
+SELECT lives_ok(
+  format($$UPDATE public.items SET sync_enabled = FALSE, shopify_product_id = NULL, shopify_variant_id = NULL,
+             shopify_inventory_item_id = NULL WHERE id = %L$$, :'leg3'),
+  'clearing all four sync columns of a legacy-flagged item succeeds (client role)'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-new' WHERE id = %L$$, :'leg2'),
+  'P0001', NULL, 'setting a new shopify id on a legacy item is refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_product_id = 'p-changed' WHERE id = %L$$, :'leg4'),
+  'P0001', NULL, 'changing a shopify id of a legacy item to another value is refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'plain_other'),
+  'P0001', 'Shopify sync is limited to the configured vendor', 'enabling sync on a plain other-vendor item is refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'aly', :'leg4'),
+  'P0001', 'Shopify sync is limited to the configured vendor', 'moving a legacy-flagged item INTO the sync consignor is refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'other', :'aly_item3'),
+  'P0001', NULL, 'moving an enabled/linked sync-consignor item out is still refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'aly_item2'),
+  'P0001', 'Shopify sync fields can only be changed by the sync', 'a client role still cannot change sync columns of a sync-consignor item'
+);
+RESET ROLE;
+
+-- A cleared item may move into the sync consignor.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(
+  format($$UPDATE public.items SET sync_enabled = FALSE, shopify_product_id = NULL, shopify_variant_id = NULL,
+             shopify_inventory_item_id = NULL WHERE id = %L$$, :'leg4'),
+  'legacy flags can be cleared before a move');
+SELECT lives_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'aly', :'leg4'),
+  'after clearing, the item can move into the sync consignor'
+);
+RESET ROLE;
+SELECT is((SELECT consignor_id FROM public.items WHERE id = :'leg2'::uuid), :'other_b'::uuid, 'the moved legacy item changed vendor');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'leg2'::uuid), FALSE, 'leg2 sync_enabled is cleared');
+SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'leg2'::uuid), 'inv-l2', 'leg2 ids survived (only sync_enabled was cleared)');
+
+-- Moves between non-sync vendors keep the flags (checked on a fresh row).
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled, shopify_inventory_item_id)
+VALUES ('c2000000-0000-0000-0000-000000000024', :'other', 'SHOPTEST-L5', 'Legacy 5', 10, 5, TRUE, 'inv-l5');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-000000000024'$$, :'other_b'),
+  'moving a flagged item between non-sync vendors succeeds');
+RESET ROLE;
+SELECT is((SELECT sync_enabled AND shopify_inventory_item_id = 'inv-l5' FROM public.items WHERE id = 'c2000000-0000-0000-0000-000000000024'), TRUE,
+  'the move kept the flags');
+
+-- service_role may clear too.
+SET LOCAL ROLE service_role;
+SELECT lives_ok(
+  $$UPDATE public.items SET sync_enabled = FALSE WHERE id = 'c2000000-0000-0000-0000-000000000024'$$,
+  'service_role clearing sync_enabled alone succeeds');
+RESET ROLE;
+
+-- A vendor can still change the quantity of their own legacy-flagged item; re-read after edits.
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000004', TRUE);
+SELECT lives_ok(
+  format($$UPDATE public.items SET quantity = 2 WHERE id = %L$$, :'legacy_item'),
+  'the owning vendor can change the quantity of their legacy-flagged item');
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Legacy vendor renamed', price = 13 WHERE id = %L$$, :'legacy_item'),
+  'the owning vendor can edit name and price of their legacy-flagged item');
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'legacy_item'::uuid), 2, 'vendor quantity change took effect');
+SELECT is((SELECT name || '/' || price::text FROM public.items WHERE id = :'legacy_item'::uuid), 'Legacy vendor renamed/13.00',
+  'vendor name and price edit took effect');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'legacy_item'::uuid), 0,
+  'vendor edits of the legacy item queued nothing');
+
+-- No function in the feature carries a UUID literal other than the sync consignor's.
+SELECT is((
+  SELECT COUNT(*)::int
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspname = 'public'
+  CROSS JOIN LATERAL regexp_matches(p.prosrc,
+    '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'g') AS m
+  WHERE (p.proname LIKE '%shopify%' OR p.proname = 'adjust_synced_item_quantity')
+    AND lower(m[1]) IS DISTINCT FROM '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+    AND lower(m[1]) IS NOT NULL
+), 0, 'no shopify function body contains a UUID literal other than the sync consignor''s');
+SELECT is((
+  SELECT COUNT(*)::int
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace AND n.nspname = 'public'
+  WHERE (p.proname LIKE '%shopify%' OR p.proname = 'adjust_synced_item_quantity')
+    AND p.proname <> 'shopify_sync_consignor_id'
+    AND p.prosrc ~* '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+), 0, 'only shopify_sync_consignor_id holds the literal; other function bodies call it');
+
+-- Duplicate pre-check: counts only the sync consignor's rows, count-only message, owner only.
+SELECT is(has_function_privilege('service_role', 'public.shopify_assert_no_duplicate_links()', 'EXECUTE'), FALSE, 'service_role cannot run the duplicate pre-check');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_assert_no_duplicate_links()', 'EXECUTE'), FALSE, 'authenticated cannot run the duplicate pre-check');
+DROP INDEX public.items_shopify_inventory_item_id_key;
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (consignor_id, sku, name, price, quantity, shopify_inventory_item_id) VALUES
+  (:'other', 'SHOPTEST-D1', 'Dup other 1', 1, 1, 'inv-dup-o'),
+  (:'other', 'SHOPTEST-D2', 'Dup other 2', 1, 1, 'inv-dup-o');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SELECT lives_ok($$SELECT public.shopify_assert_no_duplicate_links()$$, 'duplicates among another vendor''s rows do not raise');
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (consignor_id, sku, name, price, quantity, shopify_inventory_item_id) VALUES
+  (:'aly', 'SHOPTEST-D3', 'Dup aly 1', 1, 1, 'inv-dup-a'),
+  (:'aly', 'SHOPTEST-D4', 'Dup aly 2', 1, 1, 'inv-dup-a');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SELECT throws_ok($$SELECT public.shopify_assert_no_duplicate_links()$$, 'P0001',
+  'Cannot add the unique Shopify inventory item index: 1 inventory item ids are shared by several items of the sync vendor. Resolve the duplicates first.',
+  'duplicates among the sync vendor''s rows raise with a count-only message');
 
 SELECT * FROM finish();
 ROLLBACK;

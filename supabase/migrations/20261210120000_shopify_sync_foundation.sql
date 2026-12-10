@@ -2,41 +2,53 @@
 -- Idempotent: safe to re-apply.
 
 -- ---------------------------------------------------------------------------
--- Pre-flight, before anything else runs: the unique index on items.shopify_inventory_item_id
--- below covers the sync consignor's rows only. Duplicates among THOSE rows would abort it;
--- say so plainly (counts only) instead of failing with a bare index error. Legacy flags on
--- other vendors' items are ignored by the sync and never counted or changed. Nothing is
--- modified or deleted here.
+-- The one vendor the sync belongs to. A "synced item" everywhere in SQL is
+-- sync_enabled IS TRUE AND consignor_id = public.shopify_sync_consignor_id(); flags left on
+-- other vendors' items by the retired sync are inert. Same literal as the shopify_config
+-- CHECK and the index predicate below (those cannot call a function). Not secret, and the
+-- item triggers are not SECURITY DEFINER, so every client role needs EXECUTE (a missing
+-- grant would make every items UPDATE fail while planning the trigger).
 -- ---------------------------------------------------------------------------
-DO $$
+CREATE OR REPLACE FUNCTION public.shopify_sync_consignor_id()
+RETURNS uuid
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$ SELECT '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'::uuid $$;
+
+REVOKE ALL ON FUNCTION public.shopify_sync_consignor_id() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.shopify_sync_consignor_id() TO anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
+-- Pre-flight, before anything else changes: the unique index on
+-- items.shopify_inventory_item_id below covers the sync consignor's rows only. Duplicates
+-- among THOSE rows would abort it; say so plainly (counts only) instead of failing with a
+-- bare index error. Legacy flags on other vendors' items are never counted or changed.
+-- Nothing is modified or deleted. Owner-only.
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_assert_no_duplicate_links()
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
 DECLARE
   v_dupes integer;
 BEGIN
   SELECT COUNT(*) INTO v_dupes FROM (
     SELECT shopify_inventory_item_id FROM public.items
     WHERE shopify_inventory_item_id IS NOT NULL
-      AND consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+      AND consignor_id = public.shopify_sync_consignor_id()
     GROUP BY shopify_inventory_item_id HAVING COUNT(*) > 1
   ) d;
   IF v_dupes > 0 THEN
     RAISE EXCEPTION 'Cannot add the unique Shopify inventory item index: % inventory item ids are shared by several items of the sync vendor. Resolve the duplicates first.', v_dupes;
   END IF;
-END $$;
+END;
+$$;
 
--- ---------------------------------------------------------------------------
--- The one vendor the sync belongs to. A "synced item" everywhere in SQL is
--- sync_enabled IS TRUE AND consignor_id = public.shopify_sync_consignor_id(); flags left on
--- other vendors' items by the retired sync are inert. Same literal as the shopify_config
--- CHECK below. Not secret: triggers run as the invoking role, so clients need EXECUTE.
--- ---------------------------------------------------------------------------
-CREATE OR REPLACE FUNCTION public.shopify_sync_consignor_id()
-RETURNS uuid
-LANGUAGE sql
-IMMUTABLE
-AS $$ SELECT '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'::uuid $$;
+REVOKE ALL ON FUNCTION public.shopify_assert_no_duplicate_links() FROM PUBLIC, anon, authenticated, service_role;
 
-REVOKE ALL ON FUNCTION public.shopify_sync_consignor_id() FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.shopify_sync_consignor_id() TO authenticated, service_role;
+SELECT public.shopify_assert_no_duplicate_links();
 
 -- ---------------------------------------------------------------------------
 -- shopify_config: tied to one consignor, paused by default, admin-only.
@@ -211,6 +223,23 @@ DECLARE
   v_new_linked boolean;
   v_old_linked boolean := false;
 BEGIN
+  -- Legacy flags on other vendors' items are inert. For a row that is not of the sync
+  -- consignor before or after the update, anything is allowed except setting sync_enabled
+  -- or putting a new non-NULL Shopify id on it; clearing and unrelated edits (including a
+  -- move between two non-sync vendors) pass.
+  IF TG_OP = 'UPDATE'
+     AND OLD.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id()
+     AND NEW.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id() THEN
+    IF (NEW.sync_enabled IS TRUE AND OLD.sync_enabled IS NOT TRUE)
+       OR (NEW.shopify_product_id IS NOT NULL AND NEW.shopify_product_id IS DISTINCT FROM OLD.shopify_product_id)
+       OR (NEW.shopify_variant_id IS NOT NULL AND NEW.shopify_variant_id IS DISTINCT FROM OLD.shopify_variant_id)
+       OR (NEW.shopify_inventory_item_id IS NOT NULL
+           AND NEW.shopify_inventory_item_id IS DISTINCT FROM OLD.shopify_inventory_item_id) THEN
+      RAISE EXCEPTION 'Shopify sync is limited to the configured vendor';
+    END IF;
+    RETURN NEW;
+  END IF;
+
   v_new_linked := COALESCE(NEW.sync_enabled, false)
     OR NEW.shopify_product_id IS NOT NULL
     OR NEW.shopify_variant_id IS NOT NULL
@@ -238,10 +267,12 @@ BEGIN
   END IF;
 
   IF TG_OP = 'UPDATE' AND NEW.consignor_id IS DISTINCT FROM OLD.consignor_id THEN
-    v_old_linked := OLD.shopify_product_id IS NOT NULL
+    v_old_linked := OLD.sync_enabled IS TRUE
+      OR OLD.shopify_product_id IS NOT NULL
       OR OLD.shopify_variant_id IS NOT NULL
       OR OLD.shopify_inventory_item_id IS NOT NULL;
     IF v_old_linked
+       OR NEW.sync_enabled IS TRUE
        OR NEW.shopify_product_id IS NOT NULL
        OR NEW.shopify_variant_id IS NOT NULL
        OR NEW.shopify_inventory_item_id IS NOT NULL THEN

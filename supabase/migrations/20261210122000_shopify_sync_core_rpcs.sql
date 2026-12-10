@@ -66,7 +66,7 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  c_consignor constant uuid := '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
+  c_consignor constant uuid := public.shopify_sync_consignor_id();
   v_item public.items%ROWTYPE;
   v_new integer;
   v_has_sending boolean;
@@ -456,7 +456,7 @@ AS $$
     LEFT JOIN levels l ON l.inventory_item_id = i.shopify_inventory_item_id
     WHERE i.sync_enabled IS TRUE
       AND i.shopify_inventory_item_id IS NOT NULL
-      AND i.consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+      AND i.consignor_id = public.shopify_sync_consignor_id()
   )
   SELECT b.id,
          b.sku,
@@ -495,7 +495,7 @@ AS $$
   FROM public.items i
   WHERE i.sync_enabled IS TRUE
     AND i.shopify_inventory_item_id IS NOT NULL
-    AND i.consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
+    AND i.consignor_id = public.shopify_sync_consignor_id();
 $$;
 
 -- ---------------------------------------------------------------------------
