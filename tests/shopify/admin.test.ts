@@ -3,6 +3,8 @@ import {
     ADMIN_ACTIONS,
     AdminActionError,
     ENABLE_BUDGET_MS,
+    adminLogLine,
+    validateAdminRequest,
     MAX_BODY_BYTES,
     handleAdminAction,
     parseAdminBody,
@@ -16,6 +18,8 @@ import {
     ALYWILLOW_CONSIGNOR_ID,
     ShopifyScopeError,
     SyncDbError,
+    assertInLimit,
+    syncDbErrorFrom,
     type SelectQuery,
     type ShopifyVariantRow,
     type SyncConfig,
@@ -93,6 +97,7 @@ function setup(o: Setup = {}) {
             log.push(`db:rpc:${fn}`);
             rpcCalls.push({ fn, args });
             const r = o.rpc?.(fn, args);
+            if (r === undefined && fn === 'snapshot_shopify_sync') return 'snap-batch';
             return r === undefined ? null : r;
         }),
         insert: vi.fn(async (table: string, row: Row) => {
@@ -123,6 +128,7 @@ function setup(o: Setup = {}) {
             return o.rpc?.(fn) ?? null;
         }),
     };
+    const getUserDb = vi.fn(() => userDb);
     const shopify = {
         assertScopes: vi.fn(async () => {
             log.push('shopify:assertScopes');
@@ -163,7 +169,7 @@ function setup(o: Setup = {}) {
     const clockRef = { set: (v: number) => (clock = v), advance: (v: number) => (clock += v) };
     const deps: AdminDeps = {
         db: db as unknown as AdminDeps['db'],
-        userDb: userDb as unknown as AdminDeps['userDb'],
+        getUserDb: getUserDb as unknown as AdminDeps['getUserDb'],
         createShopify,
         reconcileDeps: (c) => ({
             db: { ...(db as unknown as AdminDeps['db']), getConfig: async () => c },
@@ -177,7 +183,7 @@ function setup(o: Setup = {}) {
     };
     const calls = (fn: string) => rpcCalls.filter((c) => c.fn === fn);
     const nothingTouched = () => log.length === 0;
-    return { deps, db, userDb, shopify, createShopify, log, rpcCalls, calls, inserts, updates, selects, emails, sendEmail, clock: clockRef, nothingTouched, tables };
+    return { deps, db, userDb, getUserDb, shopify, createShopify, log, rpcCalls, calls, inserts, updates, selects, emails, sendEmail, clock: clockRef, nothingTouched, tables };
 }
 
 const run = (t: ReturnType<typeof setup>, action: string, params: Record<string, unknown> = {}) => handleAdminAction(t.deps, action, params);
@@ -373,6 +379,40 @@ describe('save_config', () => {
             sync_paused: true,
         });
         expect(t.updates).toEqual([]);
+    });
+
+    it('pauses a running sync through set_shopify_sync_paused (alert row in SQL) and emails, before writing the row', async () => {
+        const t = setup({ config: { ...config, syncPaused: false } });
+        await run(t, 'save_config', params);
+        expect(t.calls('set_shopify_sync_paused')[0].args).toEqual({ p_paused: true, p_reason: 'Configuration saved' });
+        expect(t.emails).toHaveLength(1);
+        expect(t.emails[0].subject).toBe('RavenPOS Shopify sync: sync_paused');
+        expect(t.log.indexOf('db:rpc:set_shopify_sync_paused')).toBeLessThan(t.log.indexOf('db:update:shopify_config'));
+        expect(t.updates[0].values).not.toHaveProperty('paused_reason');
+        expect(t.updates[0].values).not.toHaveProperty('paused_at');
+    });
+
+    it('does not pause or email when the sync is already paused, nor on the first insert', async () => {
+        const already = setup();
+        await run(already, 'save_config', params);
+        expect(already.calls('set_shopify_sync_paused')).toEqual([]);
+        expect(already.emails).toEqual([]);
+        const first = setup({ config: null });
+        await run(first, 'save_config', params);
+        expect(first.calls('set_shopify_sync_paused')).toEqual([]);
+        expect(first.emails).toEqual([]);
+    });
+
+    it('does not write the config when pausing fails', async () => {
+        const t = setup({
+            config: { ...config, syncPaused: false },
+            rpc: (fn) => {
+                if (fn === 'set_shopify_sync_paused') throw new SyncDbError('down', '08006', 'down');
+            },
+        });
+        await expect(run(t, 'save_config', params)).rejects.toBeInstanceOf(SyncDbError);
+        expect(t.updates).toEqual([]);
+        expect(t.emails).toEqual([]);
     });
 
     it('updates the one active row in place (consignor constant, paused, stored webhook id cleared for a new store)', async () => {
@@ -636,7 +676,7 @@ describe('enable_items', () => {
             },
         });
         const res = await run(t, 'enable_items', { itemIds: [id(1), id(2)] });
-        expect(res).toEqual({ enabled: [id(2)], skipped: [{ itemId: id(1), reason: 'Item has open Shopify sync changes' }] });
+        expect(res).toEqual({ enabled: [id(2)], skipped: [{ itemId: id(1), reason: 'Item has open Shopify sync changes' }], snapshotBatchId: 'snap-batch' });
     });
 
     it('an outcome other than enabled (deferred, stale) is skipped with the outcome as the reason', async () => {
@@ -646,7 +686,7 @@ describe('enable_items', () => {
             webhooks: [hook],
             rpc: (fn) => (fn === 'enable_shopify_item_sync' ? { outcome: 'deferred' } : undefined),
         });
-        expect(await run(t, 'enable_items', { itemIds: [id(1)] })).toEqual({ enabled: [], skipped: [{ itemId: id(1), reason: 'deferred' }] });
+        expect(await run(t, 'enable_items', { itemIds: [id(1)] })).toEqual({ enabled: [], skipped: [{ itemId: id(1), reason: 'deferred' }], snapshotBatchId: 'snap-batch' });
     });
 
     it('a database error other than a message for the admin stops the run and is not a 400', async () => {
@@ -685,6 +725,102 @@ describe('enable_items', () => {
         const t = setup({ tables: { items: [linked(1)] }, variants: [variant(1)], rpc: enableRpc, webhooks: [hook] });
         await run(t, 'enable_items', { itemIds: [id(1)] });
         expect(t.calls('set_shopify_sync_paused')).toEqual([]);
+    });
+});
+
+describe('enable_items: budget, safety snapshot', () => {
+    const linked = (n: number) => item(n, { shopify_inventory_item_id: `inv${n}` });
+    const hook = { id: 'w1', topic: 'INVENTORY_LEVELS_UPDATE', callbackUrl: CALLBACK };
+    const enableRpc = (fn: string) => (fn === 'enable_shopify_item_sync' ? { outcome: 'applied', sync_enabled: true } : undefined);
+
+    it('the 100 second budget starts on entry: a slow webhook check and location read use it up', async () => {
+        const t: ReturnType<typeof setup> = setup({
+            tables: { items: [linked(1), linked(2)] },
+            webhooks: [hook],
+            rpc: enableRpc,
+            shopify: {
+                listVariants: vi.fn(async () => {
+                    t.clock.advance(ENABLE_BUDGET_MS + 1);
+                    return [variant(1), variant(2)];
+                }),
+            },
+        });
+        const res = await run(t, 'enable_items', { itemIds: [id(1), id(2)] });
+        expect(res).toMatchObject({ enabled: [], skipped: [{ itemId: id(1), reason: 'not_attempted' }, { itemId: id(2), reason: 'not_attempted' }] });
+        expect(t.calls('enable_shopify_item_sync')).toEqual([]);
+        expect(t.calls('snapshot_shopify_sync')).toEqual([]);
+    });
+
+    it('takes its own snapshot after the webhook check and the level read, before the first enable', async () => {
+        const t = setup({ tables: { items: [linked(1), linked(2)] }, variants: [variant(1), variant(2, { available: null })], rpc: enableRpc });
+        const res = (await run(t, 'enable_items', { itemIds: [id(1), id(2)] })) as { snapshotBatchId: string; enabled: string[] };
+        const order = ['shopify:createWebhook', 'shopify:listVariants', 'db:rpc:snapshot_shopify_sync', 'db:rpc:enable_shopify_item_sync'].map((e) => t.log.indexOf(e));
+        expect(order.every((i) => i >= 0)).toBe(true);
+        expect([...order].sort((a, b) => a - b)).toEqual(order);
+        expect(t.calls('snapshot_shopify_sync')[0].args).toEqual({ p_levels: [{ item_id: id(1), available: 9 }] });
+        expect(t.updates).toContainEqual({ table: 'shopify_sync_snapshots', match: { batch_id: 'snap-batch' }, values: { note: 'pre-enable' } });
+        expect(res.snapshotBatchId).toBe('snap-batch');
+        expect(res.enabled).toEqual([id(1)]);
+    });
+
+    it('when the snapshot fails nothing is enabled and the action errors', async () => {
+        const t = setup({
+            tables: { items: [linked(1)] },
+            variants: [variant(1)],
+            webhooks: [hook],
+            rpc: (fn) => {
+                if (fn === 'snapshot_shopify_sync') throw new SyncDbError('snapshot failed', '08006', 'snapshot failed');
+            },
+        });
+        await expect(run(t, 'enable_items', { itemIds: [id(1)] })).rejects.toBeInstanceOf(SyncDbError);
+        expect(t.calls('enable_shopify_item_sync')).toEqual([]);
+    });
+
+    it('takes no snapshot when no item is eligible', async () => {
+        const t = setup({ tables: { items: [item(1)] }, webhooks: [hook] });
+        const res = (await run(t, 'enable_items', { itemIds: [id(1)] })) as { snapshotBatchId: string | null };
+        expect(t.calls('snapshot_shopify_sync')).toEqual([]);
+        expect(res.snapshotBatchId).toBeNull();
+    });
+});
+
+describe('link when the preview changes in between', () => {
+    it('a variant whose barcode changed after link_preview makes link fail with no RPC', async () => {
+        const items = [item(1), item(2)];
+        const variants = [variant(1), variant(2)];
+        const tables = { items, shopify_sync_snapshots: [{ batch_id: BATCH, item_id: id(1) }] };
+        const before = setup({ tables, variants });
+        const { previewHash } = (await run(before, 'link_preview')) as { previewHash: string };
+        variants[1] = variant(2, { barcode: 'CHANGED' });
+        const t = setup({ tables, variants });
+        const err = await adminError(run(t, 'link', { batchId: BATCH, previewHash }));
+        expect(err.message).toBe('Preview is out of date');
+        expect(t.calls('link_shopify_items')).toEqual([]);
+    });
+});
+
+describe('log line', () => {
+    it('contains the validated action and user id, plus the reason for pause and void_outbox only', () => {
+        expect(adminLogLine(validateAdminRequest('pause', { reason: ' maintenance ' }), 'u1')).toBe('shopify-sync-admin action=pause user=u1 reason="maintenance"');
+        expect(adminLogLine(validateAdminRequest('void_outbox', { id: id(1), reason: 'stranded' }), 'u1')).toBe('shopify-sync-admin action=void_outbox user=u1 reason="stranded"');
+        expect(adminLogLine(validateAdminRequest('enable_items', { itemIds: [id(1)], reason: 'sneaky' }), 'u1')).toBe('shopify-sync-admin action=enable_items user=u1');
+        expect(() => validateAdminRequest('pause', { reason: '' })).toThrowError(AdminActionError);
+    });
+});
+
+describe('database error helpers', () => {
+    it('keeps only the database message for an error written for the admin (P0001)', () => {
+        const e = syncDbErrorFrom('insert into x failed', { message: 'Item has open Shopify sync changes', code: 'P0001' });
+        expect(e.message).toBe('Item has open Shopify sync changes');
+        expect(e.detail).toBe('Item has open Shopify sync changes');
+        const other = syncDbErrorFrom('insert into x failed', { message: 'duplicate key', code: '23505' });
+        expect(other.message).toBe('insert into x failed: duplicate key');
+        expect(other.code).toBe('23505');
+    });
+    it('refuses an in-list longer than 100 values', () => {
+        expect(() => assertInLimit({ in: { id: Array.from({ length: 101 }, (_, i) => String(i)) } })).toThrow();
+        expect(() => assertInLimit({ in: { id: Array.from({ length: 100 }, (_, i) => String(i)) } })).not.toThrow();
+        expect(() => assertInLimit({ eq: { a: 1 } })).not.toThrow();
     });
 });
 
@@ -785,14 +921,45 @@ describe('resume, status and outbox repair', () => {
         const t = setup({ rpc: (fn) => (fn === 'shopify_sync_status' ? status : undefined) });
         expect(await run(t, 'status')).toBe(status);
         expect(t.log).toEqual(['userDb:rpc:shopify_sync_status']);
+        expect(t.getUserDb).toHaveBeenCalledTimes(1);
     });
 
     it('status that comes back empty is an error, not a silent null', async () => {
         await expect(run(setup(), 'status')).rejects.toThrow();
     });
 
-    it('retry_outbox, resolve_outbox and void_outbox pass the id (and resolution) to their RPCs', async () => {
+    it('only status builds the caller-JWT client', async () => {
         const t = setup();
+        await run(t, 'pause', { reason: 'x' });
+        expect(t.getUserDb).not.toHaveBeenCalled();
+    });
+
+    const outboxTables = (): Tables => ({
+        items: [item(1), item(50, { consignor_id: id(555) })],
+        shopify_outbox: [
+            { id: id(5), item_id: id(1) },
+            { id: id(6), item_id: id(1) },
+            { id: id(7), item_id: id(1) },
+            { id: id(8), item_id: id(50) },
+            { id: id(9), item_id: null },
+        ],
+    });
+
+    it.each([
+        ['retry_outbox', {}, 'retry_shopify_outbox'],
+        ['resolve_outbox', { resolution: 'delivered' }, 'resolve_shopify_outbox'],
+        ['void_outbox', { reason: 'r' }, 'void_shopify_outbox'],
+    ])('%s refuses a row of another vendor, a row without an item, or an unknown row, with no RPC', async (action, extra, rpcName) => {
+        for (const n of [8, 9, 999]) {
+            const t = setup({ tables: outboxTables() });
+            const err = await adminError(run(t, action, { id: id(n), ...extra }));
+            expect(err).toMatchObject({ message: 'Outbox row not found', status: 400 });
+            expect(t.calls(rpcName)).toEqual([]);
+        }
+    });
+
+    it('retry_outbox, resolve_outbox and void_outbox pass the id (and resolution) to their RPCs', async () => {
+        const t = setup({ tables: outboxTables() });
         await run(t, 'retry_outbox', { id: id(5) });
         await run(t, 'resolve_outbox', { id: id(6), resolution: 'resend' });
         expect(await run(t, 'void_outbox', { id: id(7), reason: 'stranded by restore' })).toEqual({ voided: true });
@@ -803,6 +970,7 @@ describe('resume, status and outbox repair', () => {
 
     it('a repair RPC that raises for the admin is a 400 with its message', async () => {
         const t = setup({
+            tables: outboxTables(),
             rpc: () => {
                 throw new SyncDbError('x', 'P0001', 'Only undelivered changes can be voided');
             },
@@ -896,13 +1064,17 @@ describe('reversal_preview and reversal_confirm', () => {
         expect(t.calls('queue_shopify_reversal').map((c) => c.args)).toEqual([id(101), id(102), id(103), id(104)].map((x) => ({ p_outbox_ids: [x] })));
     });
 
-    it('a database error that is not for the admin aborts reversal_confirm', async () => {
+    it('an unexpected error on one id is recorded generically and the rest carry on', async () => {
+        const spy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
         const t = setup({
-            tables: { items: [item(1)], shopify_outbox: [sent(101, 1)] },
-            rpc: () => {
-                throw new SyncDbError('boom', '08006', 'boom');
+            tables: { items: [item(1)], shopify_outbox: [sent(101, 1), sent(102, 1)] },
+            rpc: (fn, args) => {
+                if (fn === 'queue_shopify_reversal' && (args!.p_outbox_ids as string[])[0] === id(101)) throw new SyncDbError('secret detail', '08006', 'secret detail');
+                return 1;
             },
         });
-        await expect(run(t, 'reversal_confirm', { ids: [id(101)] })).rejects.not.toBeInstanceOf(AdminActionError);
+        const res = await run(t, 'reversal_confirm', { ids: [id(101), id(102)] });
+        spy.mockRestore();
+        expect(res).toEqual({ queued: 1, failed: [{ id: id(101), reason: 'unexpected error' }] });
     });
 });

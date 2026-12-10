@@ -1160,6 +1160,19 @@ SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000
   'undo of a keep restore: the stranded-row item still has its quantity');
 SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000092'), 9,
   'undo of a keep restore: the old-link-reversal item still has its quantity');
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000093'), 10,
+  'undo of a keep restore: the synced item with kept rows is back at its pre-restore quantity');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000093'), FALSE,
+  'undo of a keep restore: the synced item is back at its pre-restore sync state');
+
+-- Void mode: the unsynced-then-and-now items keep their quantity as well (their rows are voided).
+SELECT public.restore_shopify_sync_snapshot(:'batchk'::uuid, TRUE) AS resk3 \gset
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000091'), 7,
+  'void restore: an item unsynced then and now keeps its quantity');
+SELECT is((SELECT quantity FROM public.items WHERE id = 'c5000000-0000-0000-0000-000000000092'), 9,
+  'void restore: the old-link-reversal item keeps its quantity');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000a4'), 'voided',
+  'void restore voided the stranded row');
 
 -- ---------------------------------------------------------------------------
 -- No active configuration.

@@ -7,6 +7,7 @@ import {
     ShopifyRetryableError,
     ShopifyScopeError,
     ShopifyUnknownOutcomeError,
+    STORE_NAME_PATTERN,
     type AllowedOperation,
     type InventoryLevel,
     type ShopifyVariantRow,
@@ -162,9 +163,17 @@ function requirePayload(data: Json, key: string): Json {
     return payload;
 }
 
+/** Throws (before any request) unless the name is a plain store handle; it ends up in a host name. */
+function assertStoreName(storeName: string): string {
+    if (typeof storeName !== 'string' || !STORE_NAME_PATTERN.test(storeName)) {
+        throw new ShopifyDefinitiveError('Invalid Shopify store name');
+    }
+    return storeName;
+}
+
 /** The shop's canonical host name, for comparing against the webhook shop-domain header. */
 export function shopDomain(storeName: string): string {
-    return `${storeName.trim().toLowerCase()}.myshopify.com`;
+    return `${assertStoreName(storeName.trim().toLowerCase())}.myshopify.com`;
 }
 
 type Runner = (operationName: string, variables: Record<string, unknown>) => Promise<Json>;
@@ -301,6 +310,7 @@ export function __runForTest(deps: ShopifyClientDeps, operationName: string, var
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function createShopifyClient(deps: ShopifyClientDeps): ShopifyClient {
+    assertStoreName(deps.storeName);
     const run = makeRunner(deps);
     const sleep = deps.sleep ?? defaultSleep;
 

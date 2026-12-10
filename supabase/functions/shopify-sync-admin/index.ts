@@ -6,7 +6,7 @@ import { corsHeaders } from '../_shared/cors.ts'
 import { createAlertEmailSender } from '../_shared/shopifyAlertEmail.ts'
 import { createReconcileDeps, createShopifyFromEnv } from '../_shared/shopifyReconcileDeps.ts'
 import { authoriseAdminRequest } from '../_shared/shopifyRequestAuth.ts'
-import { AdminActionError, handleAdminAction, MAX_BODY_BYTES, parseAdminBody, readBodyLimited } from '../_shared/shopifySync/admin.ts'
+import { AdminActionError, adminLogLine, handleAdminAction, MAX_BODY_BYTES, parseAdminBody, readBodyLimited, validateAdminRequest } from '../_shared/shopifySync/admin.ts'
 import { createServiceClient, createSyncDb, createUserClient } from '../_shared/shopifySync/db.ts'
 
 const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
@@ -32,15 +32,19 @@ Deno.serve(async (req) => {
         if (text === null) return json({ error: 'Request body too large' }, 413)
         const { action, params } = parseAdminBody(text)
 
-        // Who did what: the action name and user id only, never the params.
-        console.log(`shopify-sync-admin action=${action.slice(0, 40)} user=${admin.userId}`)
+        // Who did what: logged only after validation, and only the validated action, user id and (pause / void_outbox) reason.
+        console.log(adminLogLine(validateAdminRequest(action, params), admin.userId))
 
         const db = createSyncDb(serviceClient)
-        const userDb = createSyncDb(createUserClient(url, Deno.env.get('SUPABASE_ANON_KEY')!, admin.token))
         const result = await handleAdminAction(
             {
                 db,
-                userDb,
+                // Built only when asked for (status): a missing anon key must not break every other action.
+                getUserDb: () => {
+                    const anonKey = Deno.env.get('SUPABASE_ANON_KEY')
+                    if (!anonKey) throw new AdminActionError('Status is not available on this server', 500)
+                    return createSyncDb(createUserClient(url, anonKey, admin.token))
+                },
                 createShopify: createShopifyFromEnv,
                 reconcileDeps: (config) => createReconcileDeps(db, config),
                 alerts: { db, sendEmail: createAlertEmailSender() },

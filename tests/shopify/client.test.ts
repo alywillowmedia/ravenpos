@@ -3,6 +3,7 @@ import {
     __operationNamesForTest,
     __runForTest,
     createShopifyClient,
+    shopDomain,
     type ShopifyClientDeps,
 } from '../../supabase/functions/_shared/shopifySync/client.ts';
 import {
@@ -529,5 +530,25 @@ describe('pagination guard and page retries', () => {
         await expect(client.adjustAvailable(adjustArgs)).rejects.toBeInstanceOf(ShopifyRetryableError);
         expect(sleep).not.toHaveBeenCalled();
         expect(h.gqlCalls()).toHaveLength(1);
+    });
+});
+
+describe('store name validation', () => {
+    const bad = ['evil.example/x#', 'a.b', '', 'Demo', 'a'.repeat(61), '-demo', 'demo ', 'a@b', 'a/b'];
+    it.each(bad)('createShopifyClient refuses %j and makes no request', (storeName) => {
+        const fetchSpy = vi.fn();
+        expect(() =>
+            createShopifyClient({ storeName, clientId: 'cid', clientSecret: SECRET, fetch: fetchSpy as unknown as typeof fetch }),
+        ).toThrowError(ShopifyDefinitiveError);
+        expect(fetchSpy).not.toHaveBeenCalled();
+    });
+    it.each(bad.filter((s) => s !== 'Demo' && s !== 'demo '))('shopDomain refuses %j', (storeName) => {
+        expect(() => shopDomain(storeName)).toThrowError(ShopifyDefinitiveError);
+    });
+    it('accepts a valid name of 60 characters', () => {
+        const fetchSpy = vi.fn();
+        expect(() =>
+            createShopifyClient({ storeName: 'a'.repeat(60), clientId: 'c', clientSecret: SECRET, fetch: fetchSpy as unknown as typeof fetch }),
+        ).not.toThrow();
     });
 });

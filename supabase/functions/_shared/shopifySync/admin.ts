@@ -6,7 +6,7 @@ import { emailAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
 import { ensureInventoryWebhook, runReconcile, type ReconcileDeps } from './reconcile.ts';
-import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, SyncDbError, type SyncConfig, type SyncDb } from './types.ts';
+import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, type SyncConfig, type SyncDb } from './types.ts';
 
 /** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
 export class AdminActionError extends Error {
@@ -20,8 +20,8 @@ export class AdminActionError extends Error {
 export type AdminDeps = {
     /** Service-role database. */
     db: SyncDb;
-    /** Database acting as the calling admin (their JWT): for RPCs that check is_admin(), i.e. shopify_sync_status. */
-    userDb: Pick<SyncDb, 'rpc'>;
+    /** Database acting as the calling admin (their JWT), built on demand: only for RPCs that check is_admin(), i.e. shopify_sync_status. */
+    getUserDb: () => Pick<SyncDb, 'rpc'>;
     /** A Shopify client for the named store, credentials from the function environment. */
     createShopify: (storeName: string) => ShopifyClient;
     /** ReconcileDeps for a config that was read once (same factory as the reconcile entry point). */
@@ -59,7 +59,6 @@ const CHUNK = 100;
 const RESOLUTIONS = ['delivered', 'resend'] as const;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STORE_NAME = /^[a-z0-9][a-z0-9-]{0,59}$/;
 const LOCATION = /^(?:gid:\/\/shopify\/Location\/)?(\d{1,20})$/;
 const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -145,7 +144,7 @@ function reasonText(params: Record<string, unknown>): string {
 
 function storeNameOf(params: Record<string, unknown>): string {
     const v = params.storeName;
-    if (typeof v !== 'string' || !STORE_NAME.test(v)) fail('storeName must be lower-case letters, digits and hyphens');
+    if (typeof v !== 'string' || !STORE_NAME_PATTERN.test(v)) fail('storeName must be lower-case letters, digits and hyphens');
     return v;
 }
 
@@ -165,7 +164,7 @@ function isoDateTime(params: Record<string, unknown>, key: string): { text: stri
     return { text: new Date(ms).toISOString(), ms };
 }
 
-type Parsed =
+export type Parsed =
     | { action: 'locations'; storeName: string }
     | { action: 'save_config'; storeName: string; locationId: string; locationName: string }
     | { action: 'link_preview' | 'snapshot' | 'resume_preview' | 'resume_confirm' | 'status' }
@@ -270,6 +269,22 @@ function isAdminMessage(e: unknown): e is SyncDbError {
     return e instanceof SyncDbError && e.code === 'P0001';
 }
 
+/** The outbox row's item must belong to the configured consignor; otherwise it is reported as not found. */
+async function requireOwnedOutboxRow(deps: AdminDeps, outboxId: string): Promise<void> {
+    const config = await requireConfig(deps);
+    const row = await deps.db.selectOne<{ item_id: string | null }>('shopify_outbox', { id: outboxId }, 'id, item_id');
+    const owned = row?.item_id
+        ? await deps.db.selectOne<{ id: string }>('items', { id: row.item_id, consignor_id: config.consignorId }, 'id')
+        : null;
+    if (!owned) fail('Outbox row not found');
+}
+
+/** One log line per request: the validated action, the user id, and for pause / void_outbox the validated reason. */
+export function adminLogLine(req: Parsed, userId: string): string {
+    const reason = req.action === 'pause' || req.action === 'void_outbox' ? ` reason=${JSON.stringify(req.reason)}` : '';
+    return `shopify-sync-admin action=${req.action} user=${userId}${reason}`;
+}
+
 function dbMessage(e: SyncDbError): string {
     return e.detail ?? e.message;
 }
@@ -316,17 +331,20 @@ async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
         case 'resume_confirm':
             return runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'confirmed');
         case 'retry_outbox':
+            await requireOwnedOutboxRow(deps, req.id);
             await deps.db.rpc('retry_shopify_outbox', { p_id: req.id });
             return { retried: true };
         case 'resolve_outbox':
+            await requireOwnedOutboxRow(deps, req.id);
             await deps.db.rpc('resolve_shopify_outbox', { p_id: req.id, p_resolution: req.resolution });
             return { resolved: true };
         case 'void_outbox':
-            // void_shopify_outbox takes no reason; the reason is validated so the screen cannot skip it.
+            // void_shopify_outbox takes no reason; it is validated so the screen cannot skip it, and logged by the entry point.
+            await requireOwnedOutboxRow(deps, req.id);
             await deps.db.rpc('void_shopify_outbox', { p_id: req.id });
             return { voided: true };
         case 'status': {
-            const status = await deps.userDb.rpc<unknown>('shopify_sync_status');
+            const status = await deps.getUserDb().rpc<unknown>('shopify_sync_status');
             if (status === null || status === undefined) throw new Error('shopify_sync_status returned nothing');
             return status;
         }
@@ -363,6 +381,8 @@ async function locations(deps: AdminDeps, storeName: string) {
 
 async function saveConfig(deps: AdminDeps, req: { storeName: string; locationId: string; locationName: string }) {
     const existing = await deps.db.getConfig();
+    // Accepted race: an enable_items running at the same moment can enable an item after the check below;
+    // both are admin-only, deliberate actions, and the sync is left paused either way.
     const unchanged = existing !== null && existing.storeName === req.storeName && existing.locationId === req.locationId;
     if (!unchanged) {
         const enabled = await deps.db.selectOne<{ id: string }>(
@@ -375,6 +395,11 @@ async function saveConfig(deps: AdminDeps, req: { storeName: string; locationId:
 
     // The consignor is always the constant, never a param; the sync is always left paused.
     if (existing) {
+        // A running sync is paused the normal way (alert row written in SQL, then the email), never silently.
+        if (!existing.syncPaused) {
+            await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: 'Configuration saved' });
+            await emailAlert(deps.alerts, 'sync_paused', { reason: 'Configuration saved' });
+        }
         // Update in place: one active row (unique index on is_active) and no window without a config.
         const values: Record<string, unknown> = {
             store_name: req.storeName,
@@ -383,10 +408,6 @@ async function saveConfig(deps: AdminDeps, req: { storeName: string; locationId:
             consignor_id: ALYWILLOW_CONSIGNOR_ID,
             sync_paused: true,
         };
-        if (!existing.syncPaused) {
-            values.paused_reason = 'Configuration saved';
-            values.paused_at = new Date(deps.now()).toISOString();
-        }
         // A subscription belongs to the store it was made in.
         if (!unchanged) values.webhook_subscription_id = null;
         await deps.db.update('shopify_config', { is_active: true }, values);
@@ -439,6 +460,8 @@ async function link(deps: AdminDeps, req: { batchId: string; previewHash: string
 type Skip = { itemId: string; reason: string };
 
 async function enableItems(deps: AdminDeps, itemIds: string[]) {
+    // The 100 second budget covers everything: the webhook check, the location read, the snapshot and the enables.
+    const started = deps.now();
     const config = await requireConfig(deps);
     const reconcileDeps = deps.reconcileDeps(config);
 
@@ -471,12 +494,25 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
     }
 
     const enabled: string[] = [];
+    let snapshotBatchId: string | null = null;
     if (ready.length > 0) {
         // One Shopify read for the whole batch.
         const variants = await reconcileDeps.shopify.listVariants(config.locationId);
         const byInventoryItem = new Map(variants.map((v) => [v.inventoryItemId, v]));
-        const started = deps.now();
-        let outOfTime = false;
+        let outOfTime = deps.now() - started >= ENABLE_BUDGET_MS;
+
+        // Recovery point taken now with the levels just read, so a restore never goes back to a stale link-time snapshot.
+        // If it cannot be taken, nothing is enabled (the error propagates).
+        if (!outOfTime) {
+            const levels = ready.flatMap((row) => {
+                const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
+                return v && v.tracked && v.available !== null ? [{ item_id: row.id, available: v.available }] : [];
+            });
+            const batch = await deps.db.rpc<string | null>('snapshot_shopify_sync', { p_levels: levels });
+            if (typeof batch !== 'string' || batch === '') throw new Error('snapshot_shopify_sync returned no batch id');
+            await deps.db.update('shopify_sync_snapshots', { batch_id: batch }, { note: 'pre-enable' });
+            snapshotBatchId = batch;
+        }
         for (const row of ready) {
             if (!outOfTime && deps.now() - started >= ENABLE_BUDGET_MS) outOfTime = true;
             if (outOfTime) {
@@ -506,7 +542,7 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
             }
         }
     }
-    return { enabled, skipped };
+    return { enabled, skipped, snapshotBatchId };
 }
 
 type SentRow = { id: string; item_id: string | null; delta: number; sent_at: string; reason: string | null };
@@ -591,8 +627,12 @@ async function reversalConfirm(deps: AdminDeps, ids: string[]) {
             if (n > 0) queued += n;
             else failed.push({ id, reason: 'Not sent, or already reversed' });
         } catch (e) {
-            if (!isAdminMessage(e)) throw e;
-            failed.push({ id, reason: dbMessage(e) });
+            if (isAdminMessage(e)) {
+                failed.push({ id, reason: dbMessage(e) });
+            } else {
+                console.error('reversal failed for one change:', e instanceof Error ? e.message : 'unknown error');
+                failed.push({ id, reason: 'unexpected error' });
+            }
         }
     }
     return { queued, failed };

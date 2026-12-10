@@ -18,3 +18,11 @@ ALTER TABLE public.shopify_sync_alerts
 CREATE INDEX IF NOT EXISTS shopify_outbox_recent_sent_idx
   ON public.shopify_outbox (shopify_inventory_item_id, sent_at)
   WHERE status = 'sent';
+
+-- The store name is interpolated into a host name by the Shopify client: only a plain handle
+-- may be stored (an admin can write this table directly). Same pattern as the client's.
+ALTER TABLE public.shopify_config
+  DROP CONSTRAINT IF EXISTS shopify_config_store_name_format;
+ALTER TABLE public.shopify_config
+  ADD CONSTRAINT shopify_config_store_name_format
+  CHECK (store_name ~ '^[a-z0-9][a-z0-9-]{0,59}$');

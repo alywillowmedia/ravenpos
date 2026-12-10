@@ -54,6 +54,23 @@ SELECT lives_ok(
   'shopify_config accepts Alywillow'
 );
 
+SELECT throws_ok(
+  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+           VALUES ('evil.example/x#', 'loc-1', %L, FALSE)$$, :'aly'),
+  '23514', NULL,
+  'shopify_config rejects a store name that is not a plain shop handle'
+);
+SELECT throws_ok(
+  $$UPDATE public.shopify_config SET store_name = 'Bad Name' WHERE is_active$$,
+  '23514', NULL,
+  'shopify_config rejects updating the store name to an invalid one'
+);
+SELECT lives_ok(
+  $$UPDATE public.shopify_config SET store_name = 'good-shop-2' WHERE is_active$$,
+  'shopify_config accepts a valid store name'
+);
+UPDATE public.shopify_config SET store_name = 'shoptest' WHERE is_active;
+
 SELECT is(
   (SELECT sync_paused FROM public.shopify_config WHERE is_active),
   TRUE,

@@ -3,6 +3,9 @@ export const SHOPIFY_API_VERSION = '2026-10';
 /** The one consignor (Alywillow) this sync may ever touch; mirrors the CHECK on shopify_config. */
 export const ALYWILLOW_CONSIGNOR_ID = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
 
+/** A Shopify store handle: it is interpolated into a host name, so nothing else may reach the client. Mirrors the CHECK on shopify_config.store_name. */
+export const STORE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,59}$/;
+
 export const ALLOWED_SCOPES = ['read_products', 'read_inventory', 'write_inventory', 'read_locations'] as const;
 
 export const ALLOWED_OPERATIONS = [
@@ -118,6 +121,21 @@ export class SyncDbError extends Error {
         super(message);
         this.code = code;
         this.detail = detail;
+    }
+}
+
+/** Builds a SyncDbError. A P0001 error is written for the admin, so only the database's own message is kept. */
+export function syncDbErrorFrom(prefix: string, error: { message: string; code?: string }): SyncDbError {
+    const message = error.code === 'P0001' ? error.message : `${prefix}: ${error.message}`;
+    return new SyncDbError(message, error.code, error.message);
+}
+
+export const MAX_IN_LIST = 100;
+
+/** Callers chunk their id lists; a long `in` list would overflow the request URL. */
+export function assertInLimit(query: SelectQuery): void {
+    for (const [column, values] of Object.entries(query.in ?? {})) {
+        if (values.length > MAX_IN_LIST) throw new Error(`select: in-list for ${column} is longer than ${MAX_IN_LIST}`);
     }
 }
 

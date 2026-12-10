@@ -1,7 +1,7 @@
 // Deno-only: service-role implementation of SyncDb. Must never be imported by anything Vitest loads
 // (it uses a URL import); only functions/*/index.ts may import it.
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
-import { SyncDbError, type SelectQuery, type SyncDb } from './types.ts'
+import { SyncDbError, assertInLimit, syncDbErrorFrom, type SelectQuery, type SyncDb } from './types.ts'
 
 export function createServiceClient(url: string, serviceKey: string) {
     return createClient(url, serviceKey, { auth: { autoRefreshToken: false, persistSession: false } })
@@ -19,28 +19,29 @@ export function createSyncDb(client: ReturnType<typeof createServiceClient>): Sy
     return {
         async rpc<T>(fn: string, args?: Record<string, unknown>): Promise<T> {
             const { data, error } = await client.rpc(fn, args ?? {})
-            if (error) throw new SyncDbError(`${fn} failed: ${error.message}`, error.code, error.message)
+            if (error) throw syncDbErrorFrom(`${fn} failed`, error)
             return data as T
         },
         async insert(table: string, row: Record<string, unknown>): Promise<void> {
             const { error } = await client.from(table).insert(row)
-            if (error) throw new SyncDbError(`insert into ${table} failed: ${error.message}`, error.code)
+            if (error) throw syncDbErrorFrom(`insert into ${table} failed`, error)
         },
         async update(table: string, match: Record<string, unknown>, values: Record<string, unknown>): Promise<void> {
             let q = client.from(table).update(values)
             for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
             const { error } = await q
-            if (error) throw new SyncDbError(`update ${table} failed: ${error.message}`, error.code)
+            if (error) throw syncDbErrorFrom(`update ${table} failed`, error)
         },
         async selectOne<T>(table: string, match: Record<string, unknown>, columns: string): Promise<T | null> {
             let q = client.from(table).select(columns)
             for (const [k, v] of Object.entries(match)) q = q.eq(k, v as string)
             // limit(1): the first matching row; several matches are not an error.
             const { data, error } = await q.limit(1).maybeSingle()
-            if (error) throw new SyncDbError(`select from ${table} failed: ${error.message}`, error.code)
+            if (error) throw syncDbErrorFrom(`select from ${table} failed`, error)
             return (data as T | null) ?? null
         },
         async select<T>(table: string, query: SelectQuery, columns: string): Promise<T[]> {
+            assertInLimit(query)
             const PAGE = 1000
             const MAX_ROWS = 50_000
             const rows: T[] = []
@@ -51,7 +52,7 @@ export function createSyncDb(client: ReturnType<typeof createServiceClient>): Sy
                 for (const [k, v] of Object.entries(query.gte ?? {})) q = q.gte(k, v)
                 for (const [k, v] of Object.entries(query.lt ?? {})) q = q.lt(k, v)
                 const { data, error } = await q.order(query.order ?? 'id', { ascending: true }).range(from, from + PAGE - 1)
-                if (error) throw new SyncDbError(`select from ${table} failed: ${error.message}`, error.code)
+                if (error) throw syncDbErrorFrom(`select from ${table} failed`, error)
                 const page = (data ?? []) as T[]
                 rows.push(...page)
                 if (page.length < PAGE) return rows
