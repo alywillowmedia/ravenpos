@@ -1,0 +1,173 @@
+-- Shopify sync schema foundation and the vendor link guard.
+-- Everything is synthetic and rolled back. The real Alywillow consignor already
+-- exists locally, so it is reused; test items hang off it with SHOPTEST- SKUs.
+
+BEGIN;
+CREATE EXTENSION IF NOT EXISTS pgtap WITH SCHEMA extensions;
+SELECT * FROM no_plan();
+
+\set aly '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'
+\set other 'c1000000-0000-0000-0000-000000000002'
+\set aly_item1 'c2000000-0000-0000-0000-000000000001'
+\set aly_item2 'c2000000-0000-0000-0000-000000000002'
+\set other_item 'c2000000-0000-0000-0000-000000000003'
+
+INSERT INTO public.consignors (id, consignor_number, name, commission_split, is_active)
+VALUES (:'other', 'SHOPTEST-OTHER', 'Shopify Test Other Vendor', 0.60, TRUE)
+ON CONFLICT (id) DO NOTHING;
+
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  (:'aly_item1', :'aly', 'SHOPTEST-A1', 'Shopify test A1', 10, 1),
+  (:'aly_item2', :'aly', 'SHOPTEST-A2', 'Shopify test A2', 10, 1),
+  (:'other_item', :'other', 'SHOPTEST-O1', 'Shopify test O1', 10, 1);
+
+INSERT INTO auth.users (id) VALUES
+  ('c3000000-0000-0000-0000-000000000001'),
+  ('c3000000-0000-0000-0000-000000000002'),
+  ('c3000000-0000-0000-0000-000000000003');
+
+ALTER TABLE public.employees DISABLE TRIGGER USER;
+INSERT INTO public.employees (id, name, pin_hash, pin_salt, hourly_rate, is_active) VALUES
+  ('c4000000-0000-0000-0000-000000000001', 'Shopify Guard Employee', 'hash-1', 'salt-1', 20, TRUE);
+ALTER TABLE public.employees ENABLE TRIGGER USER;
+
+ALTER TABLE public.users DISABLE TRIGGER USER;
+INSERT INTO public.users (id, email, role, consignor_id, employee_id) VALUES
+  ('c3000000-0000-0000-0000-000000000001', 'admin-shopify-guard@example.test', 'admin', NULL, NULL),
+  ('c3000000-0000-0000-0000-000000000002', 'vendor-shopify-guard@example.test', 'vendor', :'aly', NULL),
+  ('c3000000-0000-0000-0000-000000000003', 'employee-shopify-guard@example.test', 'employee', NULL, 'c4000000-0000-0000-0000-000000000001');
+ALTER TABLE public.users ENABLE TRIGGER USER;
+
+-- shopify_config: remove any rows, then check the vendor constraint.
+DELETE FROM public.shopify_config;
+
+SELECT throws_ok(
+  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+           VALUES ('shoptest', 'loc-1', %L, TRUE)$$, :'other'),
+  '23514', NULL,
+  'shopify_config rejects a consignor other than Alywillow'
+);
+
+SELECT lives_ok(
+  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+           VALUES ('shoptest', 'loc-1', %L, TRUE)$$, :'aly'),
+  'shopify_config accepts Alywillow'
+);
+
+SELECT is(
+  (SELECT sync_paused FROM public.shopify_config WHERE is_active),
+  TRUE,
+  'sync_paused defaults to true'
+);
+
+-- Link guard with an active config.
+SELECT lives_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-1' WHERE id = %L$$, :'aly_item1'),
+  'an Alywillow item can be linked'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-9' WHERE id = %L$$, :'other_item'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'another vendor''s item cannot be linked'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'other_item'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'sync_enabled cannot be turned on for another vendor''s item'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_product_id = 'prod-9' WHERE id = %L$$, :'other_item'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'a product id cannot be set on another vendor''s item'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_variant_id = 'var-9' WHERE id = %L$$, :'other_item'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'a variant id cannot be set on another vendor''s item'
+);
+SELECT throws_ok(
+  format($$INSERT INTO public.items (consignor_id, sku, name, price, shopify_inventory_item_id)
+           VALUES (%L, 'SHOPTEST-O2', 'Shopify test O2', 5, 'inv-10')$$, :'other'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'a linked item cannot be inserted for another vendor'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'other', :'aly_item1'),
+  'P0001', NULL,
+  'consignor_id cannot change on a linked item'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-1' WHERE id = %L$$, :'aly_item2'),
+  '23505', NULL,
+  'the same inventory item id cannot link two items'
+);
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Shopify test O1 renamed' WHERE id = %L$$, :'other_item'),
+  'unlinked items of other vendors stay editable'
+);
+
+-- Visibility and write access per role.
+INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta)
+VALUES (:'aly_item1', 'inv-1', -1);
+INSERT INTO public.shopify_webhook_events (webhook_id, outcome) VALUES ('shoptest-wh-1', 'applied');
+INSERT INTO public.shopify_sync_snapshots (id, batch_id, item_id, item_row)
+VALUES (uuid_generate_v4(), uuid_generate_v4(), :'aly_item1', '{}'::jsonb);
+INSERT INTO public.shopify_sync_alerts (kind) VALUES ('sync_paused');
+
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_config), 1, 'admin reads shopify_config');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'admin reads shopify_outbox');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_webhook_events), 1, 'admin reads shopify_webhook_events');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_snapshots), 1, 'admin reads shopify_sync_snapshots');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts), 1, 'admin reads shopify_sync_alerts');
+
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000002', TRUE);
+SELECT is_empty($$SELECT * FROM public.shopify_config$$, 'vendor sees no shopify_config');
+SELECT is_empty($$SELECT * FROM public.shopify_outbox$$, 'vendor sees no shopify_outbox');
+SELECT is_empty($$SELECT * FROM public.shopify_webhook_events$$, 'vendor sees no shopify_webhook_events');
+SELECT is_empty($$SELECT * FROM public.shopify_sync_snapshots$$, 'vendor sees no shopify_sync_snapshots');
+SELECT is_empty($$SELECT * FROM public.shopify_sync_alerts$$, 'vendor sees no shopify_sync_alerts');
+SELECT lives_ok(
+  format($$UPDATE public.items SET name = 'Shopify test A1 by vendor' WHERE id = %L$$, :'aly_item1'),
+  'a vendor can edit their linked item (guard reads config as definer)'
+);
+SELECT is(
+  (SELECT name FROM public.items WHERE id = :'aly_item1'::uuid),
+  'Shopify test A1 by vendor',
+  'the vendor edit took effect'
+);
+
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000003', TRUE);
+SELECT is_empty($$SELECT * FROM public.shopify_config$$, 'employee sees no shopify_config');
+SELECT is_empty($$SELECT * FROM public.shopify_outbox$$, 'employee sees no shopify_outbox');
+SELECT is_empty(
+  $$WITH u AS (UPDATE public.shopify_config SET sync_paused = FALSE RETURNING id) SELECT * FROM u$$,
+  'employee cannot update shopify_config'
+);
+SELECT throws_ok(
+  $$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('sync_paused')$$,
+  '42501', NULL,
+  'employee cannot write shopify_sync_alerts'
+);
+
+RESET ROLE;
+SELECT is((SELECT sync_paused FROM public.shopify_config WHERE is_active), TRUE, 'sync_paused untouched by the employee');
+
+-- No active config: nothing can be linked.
+UPDATE public.shopify_config SET is_active = FALSE;
+SELECT throws_ok(
+  format($$UPDATE public.items SET shopify_inventory_item_id = 'inv-2' WHERE id = %L$$, :'aly_item2'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'no active config: linking an Alywillow item is refused'
+);
+SELECT throws_ok(
+  format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'aly_item2'),
+  'P0001', 'Shopify sync is limited to the configured vendor',
+  'no active config: sync_enabled is refused'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

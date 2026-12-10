@@ -310,6 +310,30 @@ test_payouts() {
   done
 }
 
+test_shopify() {
+  require_command psql
+  load_local_status
+
+  local migration_file test_file test_output
+  for migration_file in \
+    "${ROOT_DIR}"/supabase/migrations/20261210*_shopify_sync_*.sql \
+    "${ROOT_DIR}"/supabase/migrations/20261210*_synced_items_*.sql; do
+    [[ -f "$migration_file" ]] || continue
+    printf 'Applying %s\n' "${migration_file#${ROOT_DIR}/}"
+    psql "$LOCAL_DB_URL" --quiet --set ON_ERROR_STOP=1 --file "$migration_file"
+  done
+
+  for test_file in "${ROOT_DIR}"/supabase/tests/shopify_sync_*.sql; do
+    [[ -f "$test_file" ]] || die "No supabase/tests/shopify_sync_*.sql files found."
+    printf 'Running %s\n' "${test_file#${ROOT_DIR}/}"
+    test_output="$(psql "$LOCAL_DB_URL" --set ON_ERROR_STOP=1 --file "$test_file")"
+    printf '%s\n' "$test_output"
+    if printf '%s\n' "$test_output" | grep -Eq '(^|[[:space:]])not ok [0-9]'; then
+      die "pgTAP reported a failed assertion in ${test_file#${ROOT_DIR}/}."
+    fi
+  done
+}
+
 smoke_local_api() {
   require_command curl
   require_command jq
@@ -365,6 +389,7 @@ Commands:
   restore [dir]  Restore a backup (latest when omitted) and seed local logins.
   apply-payouts  Apply the payout migration to the local clone only.
   test-payouts   Apply and run all payout SQL contract/behavior/RLS tests.
+  test-shopify   Apply the Shopify sync migrations and run their SQL tests.
   smoke          Verify local Auth and the payout queue through PostgREST.
   dev            Run Vite against the local clone.
   stop           Stop the isolated local Supabase stack, preserving its volume.
@@ -391,6 +416,7 @@ main() {
       apply_payout_migration
       ;;
     test-payouts) test_payouts ;;
+    test-shopify) test_shopify ;;
     smoke) smoke_local_api ;;
     dev)
       shift

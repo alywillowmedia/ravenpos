@@ -24,6 +24,7 @@
     "local:start": "bash scripts/local-supabase-clone.sh start",
     "local:restore": "bash scripts/local-supabase-clone.sh restore",
     "local:test:payouts": "bash scripts/local-supabase-clone.sh test-payouts",
+    "local:test:shopify": "bash scripts/local-supabase-clone.sh test-shopify",
     "local:smoke": "bash scripts/local-supabase-clone.sh smoke",
     "local:dev": "bash scripts/local-supabase-clone.sh dev",
     "local:stop": "bash scripts/local-supabase-clone.sh stop",
