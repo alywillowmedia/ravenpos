@@ -636,19 +636,25 @@ BEGIN
 END;
 $$;
 
+-- True when an email went out for this kind in the last hour and nobody has acknowledged it.
+-- plpgsql (not sql) on purpose: the `emailed` column is added by 20261210124500, which runs
+-- after this file on a fresh database, and sql-language bodies are checked at creation.
 CREATE OR REPLACE FUNCTION public.shopify_recent_alert_exists(p_kind text)
 RETURNS boolean
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT EXISTS (
+BEGIN
+  RETURN EXISTS (
     SELECT 1 FROM public.shopify_sync_alerts
     WHERE kind = p_kind
+      AND emailed IS TRUE
       AND acknowledged_at IS NULL
       AND created_at > now() - interval '1 hour'
   );
+END;
 $$;
 
 -- ---------------------------------------------------------------------------

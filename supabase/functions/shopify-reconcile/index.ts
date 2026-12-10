@@ -4,15 +4,14 @@
 // (JSON body {"mode": "scheduled" | "preview" | "confirmed"}).
 
 import { corsHeaders } from '../_shared/cors.ts'
+import { createAlertEmailSender } from '../_shared/shopifyAlertEmail.ts'
 import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
 import { createShopifyClient } from '../_shared/shopifySync/client.ts'
-import { runReconcile, type ReconcileMode } from '../_shared/shopifySync/reconcile.ts'
+import { resolveReconcileMode, runReconcile } from '../_shared/shopifySync/reconcile.ts'
 
 const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers })
-
-const MODES: readonly string[] = ['scheduled', 'preview', 'confirmed']
 
 Deno.serve(async (req) => {
     if (req.method === 'OPTIONS') {
@@ -28,20 +27,9 @@ Deno.serve(async (req) => {
         if (!caller) return json({ error: 'Unauthorized' }, 401)
 
         // The cron secret may only ever run the scheduled mode, whatever the body says.
-        let mode: ReconcileMode = 'scheduled'
-        if (caller === 'admin') {
-            let body: unknown
-            try {
-                body = await req.json()
-            } catch {
-                return json({ error: 'Invalid JSON body' }, 400)
-            }
-            const requested = body && typeof body === 'object' ? (body as { mode?: unknown }).mode : undefined
-            if (typeof requested !== 'string' || !MODES.includes(requested)) {
-                return json({ error: 'mode must be one of scheduled, preview, confirmed' }, 400)
-            }
-            mode = requested as ReconcileMode
-        }
+        const resolved = resolveReconcileMode(caller, caller === 'admin' ? await req.text() : '')
+        if ('error' in resolved) return json({ error: resolved.error }, 400)
+        const mode = resolved.mode
 
         // Read the config once; the run reuses it.
         const baseDb = createSyncDb(adminClient)
@@ -58,28 +46,7 @@ Deno.serve(async (req) => {
             fetch: (input, init) => fetch(input, init),
         })
 
-        const resendApiKey = Deno.env.get('RESEND_API_KEY')
-        const alertEmail = Deno.env.get('SHOPIFY_SYNC_ALERT_EMAIL')
-        const sendEmail = async (subject: string, text: string): Promise<void> => {
-            if (!resendApiKey || !alertEmail) {
-                console.error('Alert email not configured; skipping email')
-                return
-            }
-            const res = await fetch('https://api.resend.com/emails', {
-                method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${resendApiKey}`,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    from: 'RavenPOS <email@ravenlia.com>',
-                    to: [alertEmail],
-                    subject,
-                    text,
-                }),
-            })
-            if (!res.ok) throw new Error(`Resend responded ${res.status}`)
-        }
+        const sendEmail = createAlertEmailSender()
 
         const result = await runReconcile(
             {

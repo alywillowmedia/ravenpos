@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     BREAKER_LIMIT,
     ensureInventoryWebhook,
+    resolveReconcileMode,
     runReconcile,
     type ReconcileDeps,
     type ReconcileMode,
@@ -65,6 +66,8 @@ function setup(opts: {
     shopify?: Partial<ShopifyClient>;
     rpc?: (fn: string, args?: Record<string, unknown>) => unknown;
     enabledItem?: boolean;
+    linked?: number;
+    updateThrows?: boolean;
 }) {
     const events: string[] = [];
     const calls: Call[] = [];
@@ -80,6 +83,7 @@ function setup(opts: {
             }
             if (fn === 'shopify_reconcile_candidates') return opts.cands ?? [];
             if (fn === 'apply_shopify_inventory_level') return { outcome: 'applied' };
+            if (fn === 'shopify_linked_item_count') return opts.linked ?? (opts.cands ?? []).length;
             if (fn === 'shopify_recent_alert_exists') return false;
             return null;
         }),
@@ -87,6 +91,7 @@ function setup(opts: {
             inserts.push({ table, row });
         }),
         update: vi.fn(async (table: string, match: unknown, values: unknown) => {
+            if (opts.updateThrows) throw new Error('update failed');
             updates.push({ table, match, values });
         }),
         selectOne: vi.fn(async () => (opts.enabledItem === false ? null : { id: 'x' })),
@@ -181,7 +186,7 @@ describe('runReconcile corrections', () => {
         const res = await run(t, 'scheduled');
         expect(res).toMatchObject({ applied: 2, errors: 1 });
         expect(t.callsTo('apply_shopify_inventory_level')).toHaveLength(3);
-        expect(t.alertKinds()).toEqual(['outbox_failed']);
+        expect(t.alertKinds()).toEqual(['reconcile_failed']);
     });
 });
 
@@ -301,7 +306,7 @@ describe('failed reads', () => {
             cands: many(3).map((c) => ({ ...c, shopify_available: null, expected: null, missing_in_shopify: true })),
         });
         await expect(run(t, 'scheduled')).rejects.toThrow();
-        expect(t.alertKinds()).toEqual(['outbox_failed']);
+        expect(t.alertKinds()).toEqual(['reconcile_failed']);
         expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
         expect(t.callsTo('set_shopify_sync_paused')).toEqual([]);
     });
@@ -325,15 +330,16 @@ describe('missing variants', () => {
         expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
         expect(t.alertKinds()).toEqual(['variant_missing']);
         expect(t.inserts[0].row.detail).toEqual({ total: 1, skus: ['SKU-1'] });
-        expect(t.updates).toEqual([]);
+        expect(t.updates.filter((u) => u.table === 'items')).toEqual([]);
     });
 
     it('lists at most 50 SKUs with the total', async () => {
         const t = setup({
             cands: Array.from({ length: 80 }, (_, i) => cand(i + 1, { shopify_available: null, expected: null, missing_in_shopify: true })),
             variants: [variant(999)],
+            linked: 100,
         });
-        await run(t, 'preview');
+        await run(t, 'scheduled');
         const detail = t.inserts[0].row.detail as { total: number; skus: string[] };
         expect(detail.total).toBe(80);
         expect(detail.skus).toHaveLength(50);
@@ -393,7 +399,7 @@ describe('webhook check', () => {
         });
         const res = await run(t, 'scheduled');
         expect(res).toMatchObject({ applied: 2, errors: 1, webhookRecreated: false });
-        expect(t.alertKinds()).toEqual(['outbox_failed']);
+        expect(t.alertKinds()).toEqual(['reconcile_failed']);
     });
 
     it('a create failure is counted and creates at most one', async () => {
@@ -406,5 +412,166 @@ describe('webhook check', () => {
         const res = await run(t, 'scheduled');
         expect(res.errors).toBe(1);
         expect(t.shopify.createInventoryWebhook).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('breaker notification', () => {
+    it('a tripped breaker emails once and inserts no row from code', async () => {
+        const t = setup({ cands: many(26) });
+        await run(t, 'scheduled');
+        expect(t.emails).toEqual(['RavenPOS Shopify sync: sync_paused']);
+        expect(t.inserts).toEqual([]);
+    });
+
+    it('no email when the pause RPC throws', async () => {
+        const t = setup({
+            cands: many(26),
+            rpc: (fn) => {
+                if (fn === 'set_shopify_sync_paused') throw new Error('pause failed');
+            },
+        });
+        await expect(run(t, 'scheduled')).rejects.toThrow('pause failed');
+        expect(t.emails).toEqual([]);
+    });
+
+    it('scope failure ends in one code-written alert row and one email', async () => {
+        const t = setup({ cands: many(3), shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra'); }) } });
+        await run(t, 'scheduled');
+        expect(t.inserts).toHaveLength(1);
+        expect(t.emails).toEqual(['RavenPOS Shopify sync: scope_check_failed']);
+    });
+});
+
+describe('preview is read-only', () => {
+    it('raises no alert and inserts nothing even with missing rows', async () => {
+        const t = setup({
+            cands: [cand(1, { shopify_available: null, expected: null, missing_in_shopify: true }), cand(2)],
+            variants: [variant(2)],
+            linked: 10,
+        });
+        const res = await run(t, 'preview');
+        expect(res.corrections).toHaveLength(2);
+        expect(t.inserts).toEqual([]);
+        expect(t.emails).toEqual([]);
+    });
+});
+
+describe('rows without a Shopify level timestamp', () => {
+    it('are never applied and count as skipped', async () => {
+        const t = setup({ cands: many(3), variants: [variant(1), variant(2, { levelUpdatedAt: null }), variant(3)] });
+        const res = await run(t, 'scheduled');
+        expect(res).toMatchObject({ applied: 2, skipped: 1 });
+        expect(t.callsTo('apply_shopify_inventory_level').map((c) => c.args!.p_inventory_item_id)).toEqual(['inv-1', 'inv-3']);
+    });
+});
+
+describe('every linked item missing', () => {
+    const gone = (n: number) => cand(n, { shopify_available: null, expected: null, missing_in_shopify: true });
+
+    it('is a failed read: reconcile_failed, nothing applied, no variant_missing, no throw', async () => {
+        const t = setup({ cands: [gone(1), gone(2), gone(3)], variants: [variant(99)], linked: 3 });
+        const res = await run(t, 'scheduled');
+        expect(res.applied).toBe(0);
+        expect(t.alertKinds()).toEqual(['reconcile_failed']);
+        expect(t.inserts[0].row.detail).toMatchObject({ source: 'reconcile', reason: 'all_linked_items_missing', linked: 3 });
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+        expect(t.callsTo('set_shopify_sync_paused')).toEqual([]);
+    });
+
+    it('confirmed does not unpause in that case', async () => {
+        const t = setup({ cands: [gone(1), gone(2)], variants: [variant(99)], linked: 2, cfg: { ...baseConfig, syncPaused: true } });
+        await run(t, 'confirmed');
+        expect(t.callsTo('set_shopify_sync_paused')).toEqual([]);
+    });
+
+    it('1 of 5 missing still raises variant_missing and applies the other corrections', async () => {
+        const t = setup({ cands: [gone(1), cand(2), cand(3)], variants: [variant(2), variant(3)], linked: 5 });
+        const res = await run(t, 'scheduled');
+        expect(res.applied).toBe(2);
+        expect(t.alertKinds()).toEqual(['variant_missing']);
+    });
+
+    it('2 of 5 missing is a report, not a failed read', async () => {
+        const t = setup({ cands: [gone(1), gone(2)], variants: [variant(99)], linked: 5 });
+        await run(t, 'scheduled');
+        expect(t.alertKinds()).toEqual(['variant_missing']);
+    });
+});
+
+describe('confirmed ordering and scope', () => {
+    it('checks scopes, then housekeeping, then reads Shopify', async () => {
+        const t = setup({ cands: many(1), cfg: { ...baseConfig, syncPaused: true } });
+        await run(t, 'confirmed');
+        const order = t.events.filter((e) => ['shopify:assertScopes', 'rpc:shopify_outbox_housekeeping', 'shopify:listVariants'].includes(e));
+        expect(order).toEqual(['shopify:assertScopes', 'rpc:shopify_outbox_housekeeping', 'shopify:listVariants']);
+    });
+
+    it('scope failure keeps it paused and applies nothing', async () => {
+        const t = setup({
+            cands: many(2),
+            cfg: { ...baseConfig, syncPaused: true },
+            shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra'); }) },
+        });
+        const res = await run(t, 'confirmed');
+        expect(res.stopped).toBe('scope');
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+        expect(t.callsTo('set_shopify_sync_paused').map((c) => c.args!.p_paused)).toEqual([true]);
+    });
+});
+
+describe('stored webhook id', () => {
+    it('is repaired when a matching subscription has a different id, without an alert', async () => {
+        const t = setup({ cfg: { ...baseConfig, webhookSubscriptionId: 'old' } });
+        expect(await ensureInventoryWebhook(t.deps)).toEqual({ recreated: false });
+        expect(t.updates).toEqual([{ table: 'shopify_config', match: { is_active: true }, values: { webhook_subscription_id: 'w1' } }]);
+        expect(t.inserts).toEqual([]);
+    });
+
+    it('is repaired when none is stored', async () => {
+        const t = setup({});
+        await ensureInventoryWebhook(t.deps);
+        expect(t.updates).toHaveLength(1);
+    });
+
+    it('is left alone when it already matches', async () => {
+        const t = setup({ cfg: { ...baseConfig, webhookSubscriptionId: 'w1' } });
+        await ensureInventoryWebhook(t.deps);
+        expect(t.updates).toEqual([]);
+    });
+
+    it('create succeeds but storing the id fails: recreated, error counted; next run repairs without creating', async () => {
+        const t = setup({
+            cands: [],
+            updateThrows: true,
+            shopify: { listWebhookSubscriptions: vi.fn(async () => []) },
+        });
+        const res = await run(t, 'scheduled');
+        expect(res).toMatchObject({ webhookRecreated: true, errors: 1 });
+
+        const t2 = setup({ cands: [] });
+        const res2 = await run(t2, 'scheduled');
+        expect(res2).toMatchObject({ webhookRecreated: false, errors: 0 });
+        expect(t2.shopify.createInventoryWebhook).not.toHaveBeenCalled();
+        expect(t2.updates).toHaveLength(1);
+    });
+});
+
+describe('resolveReconcileMode', () => {
+    it('cron always gets scheduled, whatever the body says', () => {
+        for (const body of ['', 'not json', '{"mode":"confirmed"}', '{"mode":"preview"}']) {
+            expect(resolveReconcileMode('cron', body)).toEqual({ mode: 'scheduled' });
+        }
+    });
+
+    it('admin may pick each valid mode', () => {
+        for (const mode of ['scheduled', 'preview', 'confirmed']) {
+            expect(resolveReconcileMode('admin', JSON.stringify({ mode }))).toEqual({ mode });
+        }
+    });
+
+    it('admin with invalid JSON, an empty body, an unknown or non-string mode gets an error', () => {
+        for (const body of ['{oops', '', '{}', '{"mode":"nuke"}', '{"mode":1}', 'null', '[]']) {
+            expect(resolveReconcileMode('admin', body)).toHaveProperty('error');
+        }
     });
 });

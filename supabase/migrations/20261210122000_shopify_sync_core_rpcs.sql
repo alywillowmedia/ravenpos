@@ -115,6 +115,17 @@ BEGIN
     RETURN jsonb_build_object('outcome', 'deferred');
   END IF;
 
+  -- A reconcile level may have been read before a delivery that completed moments ago; when
+  -- the worker could not read the level afterwards, the stale rule cannot catch that. Defer.
+  IF p_source = 'reconcile' AND EXISTS (
+    SELECT 1 FROM public.shopify_outbox
+    WHERE shopify_inventory_item_id = p_inventory_item_id
+      AND status = 'sent'
+      AND sent_at > now() - interval '2 minutes'
+  ) THEN
+    RETURN jsonb_build_object('outcome', 'deferred');
+  END IF;
+
   v_new := p_available + v_undelivered;
 
   -- Mark the write as Shopify-originated only around this one UPDATE.
@@ -470,6 +481,24 @@ AS $$
 $$;
 
 -- ---------------------------------------------------------------------------
+-- How many items reconcile compares: sync-enabled, linked, Alywillow. Lets the job tell
+-- "every linked item is missing" (a wrong location or store) from "a few were deleted".
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_linked_item_count()
+RETURNS integer
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COUNT(*)::integer
+  FROM public.items i
+  WHERE i.sync_enabled IS TRUE
+    AND i.shopify_inventory_item_id IS NOT NULL
+    AND i.consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
+$$;
+
+-- ---------------------------------------------------------------------------
 -- Admin status summary.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.shopify_sync_status()
@@ -536,6 +565,8 @@ REVOKE ALL ON FUNCTION public.complete_shopify_outbox(uuid, integer, timestamptz
 REVOKE ALL ON FUNCTION public.fail_shopify_outbox(uuid, text, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.release_shopify_outbox(uuid, timestamptz) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION public.shopify_reconcile_candidates(jsonb) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.shopify_linked_item_count() FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.shopify_linked_item_count() TO service_role;
 REVOKE ALL ON FUNCTION public.shopify_sync_status() FROM PUBLIC, anon, authenticated;
 
 GRANT EXECUTE ON FUNCTION public.shopify_outbox_row_eligible(uuid, text, text) TO service_role;

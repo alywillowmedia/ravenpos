@@ -1095,7 +1095,9 @@ SELECT is((SELECT sync_paused FROM public.shopify_config WHERE is_active), TRUE,
 SELECT is((SELECT paused_reason FROM public.shopify_config WHERE is_active), 'manual check', 'pause stores the reason');
 SELECT is((SELECT paused_at IS NOT NULL FROM public.shopify_config WHERE is_active), TRUE, 'pause stamps paused_at');
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_alerts WHERE kind = 'sync_paused' AND detail->>'reason' = 'manual check'), 1, 'pause inserts a sync_paused alert');
-SELECT is(public.shopify_recent_alert_exists('sync_paused'), TRUE, 'recent unacknowledged alert is found');
+SELECT is(public.shopify_recent_alert_exists('sync_paused'), FALSE, 'a recent alert that was never emailed does not count');
+UPDATE public.shopify_sync_alerts SET emailed = TRUE WHERE kind = 'sync_paused';
+SELECT is(public.shopify_recent_alert_exists('sync_paused'), TRUE, 'recent unacknowledged emailed alert is found');
 SELECT is(public.shopify_recent_alert_exists('outbox_failed'), FALSE, 'no alert of another kind');
 UPDATE public.shopify_sync_alerts SET acknowledged_at = now() WHERE kind = 'sync_paused';
 SELECT is(public.shopify_recent_alert_exists('sync_paused'), FALSE, 'acknowledged alert is not recent');

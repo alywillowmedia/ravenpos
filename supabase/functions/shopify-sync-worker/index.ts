@@ -4,6 +4,7 @@
 // or by an admin user from the browser.
 
 import { corsHeaders } from '../_shared/cors.ts'
+import { createAlertEmailSender } from '../_shared/shopifyAlertEmail.ts'
 import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
 import { createShopifyClient } from '../_shared/shopifySync/client.ts'
@@ -40,28 +41,7 @@ Deno.serve(async (req) => {
             fetch: (input, init) => fetch(input, init),
         })
 
-        const resendApiKey = Deno.env.get('RESEND_API_KEY')
-        const alertEmail = Deno.env.get('SHOPIFY_SYNC_ALERT_EMAIL')
-        const sendEmail = async (subject: string, text: string): Promise<void> => {
-            if (!resendApiKey || !alertEmail) {
-                console.error('Alert email not configured; skipping email')
-                return
-            }
-            const res = await fetch('https://api.resend.com/emails', {
-                method: 'POST',
-                headers: {
-                    Authorization: `Bearer ${resendApiKey}`,
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    from: 'RavenPOS <email@ravenlia.com>',
-                    to: [alertEmail],
-                    subject,
-                    text,
-                }),
-            })
-            if (!res.ok) throw new Error(`Resend responded ${res.status}`)
-        }
+        const sendEmail = createAlertEmailSender()
 
         const result = await runWorker({
             db,

@@ -60,16 +60,16 @@ export function logError(what: string, e: unknown): void {
     console.error(`shopify worker: ${what}:`, errorMessage(e));
 }
 
-export type Alerter = (kind: string, detail: Record<string, unknown>) => Promise<void>;
+export type Alerter = (kind: string, detail: Record<string, unknown>, opts?: { dedupeInsert?: boolean }) => Promise<void>;
 
 /** One email per alert kind per run; later alerts of that kind are still recorded. Never throws. */
 export function makeAlerter(deps: WorkerDeps): Alerter {
     const emailed = new Set<string>();
-    return async (kind, detail) => {
+    return async (kind, detail, opts) => {
         const skipEmail = emailed.has(kind);
         emailed.add(kind);
         try {
-            await raiseAlert(deps.alerts, kind, detail, { skipEmail });
+            await raiseAlert(deps.alerts, kind, detail, { skipEmail, dedupeInsert: opts?.dedupeInsert });
         } catch (e) {
             logError(`could not raise ${kind} alert`, e);
         }

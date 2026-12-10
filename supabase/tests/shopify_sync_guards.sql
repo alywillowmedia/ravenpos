@@ -211,9 +211,27 @@ SELECT throws_ok(
   'deleted config: changing an existing link is refused'
 );
 
--- The cron migration schedules nothing where its settings are unset (the local database).
--- Passes either way when pg_cron is absent; when it is present, no shopify-* job may exist
--- unless the settings really are configured here.
+-- Alert kinds and the emailed flag.
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('sync_paused')$$, 'alert kind sync_paused is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('outbox_failed')$$, 'alert kind outbox_failed is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('outbox_needs_review')$$, 'alert kind outbox_needs_review is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('webhook_recreated')$$, 'alert kind webhook_recreated is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('scope_check_failed')$$, 'alert kind scope_check_failed is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('variant_missing')$$, 'alert kind variant_missing is allowed');
+SELECT lives_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('reconcile_failed')$$, 'alert kind reconcile_failed is allowed');
+SELECT throws_ok($$INSERT INTO public.shopify_sync_alerts (kind) VALUES ('bogus_kind')$$, '23514', NULL, 'an unknown alert kind is rejected');
+SELECT is((SELECT emailed FROM public.shopify_sync_alerts WHERE kind = 'reconcile_failed'), FALSE, 'emailed defaults to false');
+DELETE FROM public.shopify_sync_alerts WHERE kind IN ('sync_paused', 'outbox_failed', 'outbox_needs_review',
+  'webhook_recreated', 'scope_check_failed', 'variant_missing', 'reconcile_failed')
+  AND detail = '{}'::jsonb;
+
+-- The cron scheduling function: owner only, and a no-op (not an error) where nothing is configured.
+SELECT has_function('public', 'shopify_sync_schedule_jobs', ARRAY[]::text[], 'schedule function exists');
+SELECT is(has_function_privilege('anon', 'public.shopify_sync_schedule_jobs()', 'EXECUTE'), FALSE, 'anon cannot run the scheduler');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_sync_schedule_jobs()', 'EXECUTE'), FALSE, 'authenticated cannot run the scheduler');
+SELECT is(has_function_privilege('service_role', 'public.shopify_sync_schedule_jobs()', 'EXECUTE'), FALSE, 'service_role cannot run the scheduler');
+SELECT set_config('app.settings.shopify_sync_cron_secret', '', TRUE);
+SELECT matches(public.shopify_sync_schedule_jobs(), '^skipped: ', 'scheduler skips (does not raise) when settings are unset');
 DO $$
 DECLARE
   n integer := 0;
@@ -223,14 +241,7 @@ BEGIN
   END IF;
   PERFORM set_config('test.shopify_cron_jobs', n::text, true);
 END $$;
-SELECT is(
-  current_setting('test.shopify_cron_jobs')::integer,
-  CASE WHEN to_regclass('cron.job') IS NOT NULL
-        AND NULLIF(current_setting('app.settings.supabase_url', true), '') IS NOT NULL
-        AND NULLIF(current_setting('app.settings.shopify_sync_cron_secret', true), '') IS NOT NULL
-       THEN 2 ELSE 0 END,
-  'cron: shopify-* jobs exist only when pg_cron and the cron settings are configured'
-);
+SELECT is(current_setting('test.shopify_cron_jobs')::integer, 0, 'cron: no shopify-* jobs where the settings are unset');
 
 SELECT * FROM finish();
 ROLLBACK;

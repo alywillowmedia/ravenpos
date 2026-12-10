@@ -43,6 +43,9 @@ ALTER TABLE public.users ENABLE TRIGGER USER;
 -- ---------------------------------------------------------------------------
 SELECT has_function('public', 'shopify_undelivered_delta', ARRAY['uuid'], 'undelivered delta exists');
 SELECT has_function('public', 'apply_shopify_inventory_level', ARRAY['text','integer','timestamp with time zone','text'], 'apply exists');
+SELECT is(public.shopify_linked_item_count(), 4, 'linked count: sync-enabled linked Alywillow items only');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_linked_item_count()', 'EXECUTE'), FALSE, 'authenticated cannot execute linked count');
+SELECT is(has_function_privilege('service_role', 'public.shopify_linked_item_count()', 'EXECUTE'), TRUE, 'service_role can execute linked count');
 SELECT has_function('public', 'shopify_outbox_housekeeping', ARRAY[]::text[], 'housekeeping exists');
 SELECT has_function('public', 'claim_shopify_outbox', ARRAY['integer'], 'claim exists');
 SELECT has_function('public', 'complete_shopify_outbox', ARRAY['uuid','integer','timestamp with time zone'], 'complete exists');
@@ -160,6 +163,12 @@ SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'ite
 -- A worker apply is not deferred, and logs push_to_shopify when the quantity moves.
 SELECT is((public.apply_shopify_inventory_level('inv-A', 8, '2026-12-01 12:30:00+00', 'worker'))->>'outcome', 'applied', 'worker apply');
 SELECT is((SELECT COUNT(*)::int FROM public.sync_log WHERE item_id = :'item_a' AND direction = 'push_to_shopify'), 1, 'push_to_shopify log row');
+-- Webhook and worker sources are unaffected by a recent delivery.
+SELECT is((public.apply_shopify_inventory_level('inv-A', 8, '2026-12-01 12:35:00+00', 'webhook'))->>'outcome', 'applied', 'webhook right after a delivery still applies');
+-- Reconcile right after a delivery completed defers: its level may predate that delivery.
+SELECT is((public.apply_shopify_inventory_level('inv-A', 9, '2026-12-01 12:40:00+00', 'reconcile'))->>'outcome', 'deferred', 'reconcile right after a delivery is deferred');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'item_a'), 8, 'deferred reconcile left quantity unchanged');
+UPDATE public.shopify_outbox SET sent_at = now() - interval '3 minutes' WHERE item_id = :'item_a' AND status = 'sent';
 SELECT is((public.apply_shopify_inventory_level('inv-A', 9, '2026-12-01 12:40:00+00', 'reconcile'))->>'outcome', 'applied', 'reconcile apply');
 SELECT is((SELECT COUNT(*)::int FROM public.sync_log WHERE item_id = :'item_a' AND direction = 'reconcile'), 1, 'reconcile log row');
 SELECT set_config('ravenpos.sync_origin', 'marker', TRUE);

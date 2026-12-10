@@ -134,7 +134,7 @@ describe('rpc contract', () => {
 
     it('scans a non-trivial set of calls', () => {
         const all = sourceFiles.map((f) => readFileSync(f, 'utf8')).join('\n');
-        expect((all.match(/\.rpc\s*(?:<[^()]*?>)?\s*\(\s*'/g) ?? []).length).toBeGreaterThanOrEqual(12);
+        expect((all.match(/\.rpc\s*(?:<[^()]*?>)?\s*\(\s*'/g) ?? []).length).toBeGreaterThanOrEqual(13);
     });
 
     it('every .rpc call in the Shopify edge code matches a migration function signature', () => {
@@ -156,6 +156,24 @@ describe('rpc contract', () => {
         expect(checkRpcCalls(`db.rpc('claim_shopify_outbox', args)`, fns, 's')[0]).toMatch(/inline/);
         expect(checkRpcCalls(`db.rpc<string>('claim_shopify_outbox', { p_limit: 1 })`, fns, 's')).toEqual([]);
         expect(checkRpcCalls(`db.rpc('shopify_outbox_housekeeping')`, fns, 's')).toEqual([]);
+    });
+});
+
+describe('alert kinds', () => {
+    const kinds = [...migrationFiles]
+        .reverse()
+        .map((f) => /shopify_sync_alerts_kind_check\s+CHECK\s*\(\s*kind\s+IN\s*\(([^)]*)\)/i.exec(stripSqlComments(f.sql)))
+        .find(Boolean);
+    const allowed = new Set([...kinds![1].matchAll(/'(\w+)'/g)].map((m) => m[1]));
+
+    it('every alert kind literal the edge code passes is allowed by the kind CHECK', () => {
+        const used = new Set<string>();
+        for (const f of sourceFiles) {
+            const src = readFileSync(f, 'utf8');
+            for (const m of src.matchAll(/\b(?:alert|raiseAlert|emailAlert)\(\s*(?:[\w.]+\s*,\s*)?'(\w+)'/g)) used.add(m[1]);
+        }
+        expect(used.size).toBeGreaterThanOrEqual(7);
+        expect([...used].filter((k) => !allowed.has(k))).toEqual([]);
     });
 });
 

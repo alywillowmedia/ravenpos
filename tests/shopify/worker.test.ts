@@ -523,7 +523,7 @@ describe('raiseAlert', () => {
     it('resolves and still inserts when sendEmail rejects', async () => {
         const m = mk({ sendEmail: async () => { throw new Error('resend down'); } });
         await expect(raiseAlert(m.deps, 'outbox_failed', { a: 1 })).resolves.toBeUndefined();
-        expect(m.inserts).toEqual([{ kind: 'outbox_failed', detail: { a: 1 } }]);
+        expect(m.inserts).toEqual([{ kind: 'outbox_failed', detail: { a: 1 }, emailed: true }]);
     });
 
     it('emails the kind plus pretty-printed detail', async () => {

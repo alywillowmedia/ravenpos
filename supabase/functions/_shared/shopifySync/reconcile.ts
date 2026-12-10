@@ -1,3 +1,4 @@
+import { emailAlert } from './alerts.ts';
 import { checkScopesOrPause, errorMessage, logError, makeAlerter, type Alerter, type WorkerDeps } from './worker.ts';
 
 export const BREAKER_LIMIT = 25;
@@ -24,19 +25,45 @@ export type ReconcileDeps = WorkerDeps & { webhookCallbackUrl: string };
 export type ReconcileResult = {
     corrections: ReconcileRow[];
     applied: number;
-    /** apply_shopify_inventory_level answered deferred, stale, unknown_item or not_enabled. */
+    /** apply_shopify_inventory_level answered deferred, stale, unknown_item or not_enabled, or the level had no timestamp. */
     skipped: number;
     /** Applies that threw, plus a failed webhook check. */
     errors: number;
     breakerTripped: boolean;
     webhookRecreated: boolean;
-    /** Why the run stopped before reading Shopify, when it did. */
-    stopped: 'paused' | 'no_config' | 'scope' | null;
+    /** Why the run stopped before changing anything, when it did. */
+    stopped: 'paused' | 'no_config' | 'scope' | 'all_missing' | null;
 };
 
 const WEBHOOK_TOPIC = 'INVENTORY_LEVELS_UPDATE';
 const MAX_SKUS_IN_ALERT = 50;
 const MAX_ERROR_CHARS = 500;
+const MODES: readonly string[] = ['scheduled', 'preview', 'confirmed'];
+
+// Conditions that persist across runs write at most one row and one email per hour.
+const REPEATING = { dedupeInsert: true } as const;
+
+/**
+ * The mode for a request. The cron secret may only ever run `scheduled`, whatever the body says;
+ * an admin names the mode in a JSON body `{"mode": "scheduled" | "preview" | "confirmed"}`.
+ */
+export function resolveReconcileMode(
+    authKind: 'cron' | 'admin',
+    bodyText: string,
+): { mode: ReconcileMode } | { error: string } {
+    if (authKind === 'cron') return { mode: 'scheduled' };
+    let body: unknown;
+    try {
+        body = JSON.parse(bodyText);
+    } catch {
+        return { error: 'Invalid JSON body' };
+    }
+    const mode = body && typeof body === 'object' ? (body as { mode?: unknown }).mode : undefined;
+    if (typeof mode !== 'string' || !MODES.includes(mode)) {
+        return { error: 'mode must be one of scheduled, preview, confirmed' };
+    }
+    return { mode: mode as ReconcileMode };
+}
 
 type CandidateRow = {
     item_id: string;
@@ -55,8 +82,9 @@ const trimSlash = (u: string) => u.trim().replace(/\/+$/, '');
 
 /**
  * Makes sure Shopify has an INVENTORY_LEVELS_UPDATE subscription for our callback URL (matched by
- * topic and exact URL, ignoring a trailing slash). Creates at most one. Does nothing when no item is
- * sync-enabled. Never throws: a failure is logged, alerted and reported through `hooks.onError`.
+ * topic and exact URL, ignoring a trailing slash) and that its id is the one stored on the config.
+ * Creates at most one subscription. Does nothing when no item is sync-enabled. Never throws: a failure
+ * is logged, alerted and reported through `hooks.onError`.
  */
 export async function ensureInventoryWebhook(
     deps: ReconcileDeps,
@@ -64,6 +92,17 @@ export async function ensureInventoryWebhook(
 ): Promise<{ recreated: boolean }> {
     const alert = hooks?.alert ?? makeAlerter(deps);
     let recreated = false;
+
+    async function fail(stage: string, e: unknown): Promise<void> {
+        logError(`webhook check failed while ${stage}`, e);
+        hooks?.onError?.(e);
+        await alert(
+            'reconcile_failed',
+            { source: 'webhook_check', stage, error: errorMessage(e).slice(0, MAX_ERROR_CHARS), recreated },
+            REPEATING,
+        );
+    }
+
     let stage = 'checking webhook subscriptions';
     try {
         const config = await deps.db.getConfig();
@@ -77,23 +116,29 @@ export async function ensureInventoryWebhook(
 
         const wanted = trimSlash(deps.webhookCallbackUrl);
         const subs = await deps.shopify.listWebhookSubscriptions();
-        if (subs.some((s) => s.topic === WEBHOOK_TOPIC && trimSlash(s.callbackUrl) === wanted)) return { recreated };
+        const matching = subs.filter((s) => s.topic === WEBHOOK_TOPIC && trimSlash(s.callbackUrl) === wanted);
+
+        if (matching.length > 0) {
+            // Repair a stored id that does not point at a live matching subscription.
+            if (!matching.some((s) => s.id === config.webhookSubscriptionId)) {
+                stage = 'saving the webhook subscription id';
+                await deps.db.update('shopify_config', { is_active: true }, { webhook_subscription_id: matching[0].id });
+            }
+            return { recreated };
+        }
 
         stage = 'creating the webhook subscription';
         const id = await deps.shopify.createInventoryWebhook(deps.webhookCallbackUrl);
         recreated = true;
-        stage = 'saving the webhook subscription id';
-        await deps.db.update('shopify_config', { is_active: true }, { webhook_subscription_id: id });
-        await alert('webhook_recreated', { webhookId: id, callbackUrl: deps.webhookCallbackUrl });
+        try {
+            await deps.db.update('shopify_config', { is_active: true }, { webhook_subscription_id: id });
+        } catch (e) {
+            // The subscription exists; the next run finds it and repairs the stored id.
+            await fail('saving the webhook subscription id', e);
+        }
+        await alert('webhook_recreated', { webhookId: id, callbackUrl: deps.webhookCallbackUrl }, REPEATING);
     } catch (e) {
-        logError(`webhook check failed while ${stage}`, e);
-        hooks?.onError?.(e);
-        await alert('outbox_failed', {
-            source: 'webhook_check',
-            stage,
-            error: errorMessage(e).slice(0, MAX_ERROR_CHARS),
-            recreated,
-        });
+        await fail(stage, e);
     }
     return { recreated };
 }
@@ -115,12 +160,13 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
     if (mode === 'scheduled' && config.syncPaused) return { ...result, stopped: 'paused' };
 
     const alert = makeAlerter(deps);
+    const preview = mode === 'preview';
 
     // (2) Same scope check as the worker.
-    if (mode !== 'preview' && !(await checkScopesOrPause(deps, alert))) return { ...result, stopped: 'scope' };
+    if (!preview && !(await checkScopesOrPause(deps, alert))) return { ...result, stopped: 'scope' };
 
     // (3) Bookkeeping, so a dead worker's in-flight row does not defer every apply.
-    if (mode !== 'preview') await deps.db.rpc('shopify_outbox_housekeeping');
+    if (!preview) await deps.db.rpc('shopify_outbox_housekeeping');
 
     // (4) Read Shopify. Any failure here propagates: nothing is applied, nothing alerted, pause untouched.
     const variants = await deps.shopify.listVariants(config.locationId);
@@ -136,11 +182,18 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
 
     // No variants at all while items are linked is a broken read, not "everything vanished".
     if (variants.length === 0 && candidates.length > 0) {
-        await alert('outbox_failed', {
-            source: 'reconcile',
-            error: 'Shopify returned no variants although items are linked; nothing was changed',
-            linkedItemsChecked: candidates.length,
-        });
+        if (!preview) {
+            await alert(
+                'reconcile_failed',
+                {
+                    source: 'reconcile',
+                    reason: 'no_variants',
+                    error: 'Shopify returned no variants although items are linked; nothing was changed',
+                    linkedItemsChecked: candidates.length,
+                },
+                REPEATING,
+            );
+        }
         throw new Error('Shopify returned no variants while linked items exist');
     }
 
@@ -159,29 +212,53 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
     }));
     result.corrections = rows;
 
-    // Missing variants are reported, never unlinked.
+    // Preview is read-only: the missing rows are already in the returned list.
+    if (preview) return result;
+
     const missing = rows.filter((r) => r.missingInShopify);
-    if (missing.length > 0) {
-        await alert('variant_missing', {
-            total: missing.length,
-            skus: missing.slice(0, MAX_SKUS_IN_ALERT).map((r) => r.sku),
-        });
+
+    // Every linked item missing although Shopify returned variants: most likely the wrong
+    // location or store, not a mass deletion. Report it as a failed read and change nothing.
+    if (missing.length >= 2) {
+        const linked = await deps.db.rpc<number | null>('shopify_linked_item_count');
+        if (typeof linked === 'number' && linked >= 2 && missing.length === linked) {
+            await alert(
+                'reconcile_failed',
+                {
+                    source: 'reconcile',
+                    reason: 'all_linked_items_missing',
+                    linked,
+                    hint: 'Check the configured Shopify location',
+                },
+                REPEATING,
+            );
+            return { ...result, stopped: 'all_missing' };
+        }
     }
 
-    if (mode === 'preview') return result;
+    // Missing variants are reported, never unlinked.
+    if (missing.length > 0) {
+        await alert(
+            'variant_missing',
+            { total: missing.length, skus: missing.slice(0, MAX_SKUS_IN_ALERT).map((r) => r.sku) },
+            REPEATING,
+        );
+    }
 
     // (6) Decide.
     const correctable = rows.filter((r) => !r.missingInShopify && r.shopifyAvailable != null);
-    const toApply = mode === 'confirmed' ? correctable : correctable.filter((r) => !r.busy);
+    const candidatesToApply = mode === 'confirmed' ? correctable : correctable.filter((r) => !r.busy);
+    // A level without Shopify's timestamp cannot be ordered against newer data: never applied.
+    const toApply = candidatesToApply.filter((r) => r.levelUpdatedAt != null);
 
     if (mode === 'scheduled' && toApply.length > BREAKER_LIMIT) {
-        // set_shopify_sync_paused raises the sync_paused alert itself.
-        await deps.db.rpc('set_shopify_sync_paused', {
-            p_paused: true,
-            p_reason: `Reconcile found ${toApply.length} mismatched items`,
-        });
+        const reason = `Reconcile found ${toApply.length} mismatched items`;
+        // set_shopify_sync_paused writes the sync_paused alert row itself; only the email is ours.
+        await deps.db.rpc('set_shopify_sync_paused', { p_paused: true, p_reason: reason });
+        await emailAlert(deps.alerts, 'sync_paused', { reason, mismatched: toApply.length });
         result.breakerTripped = true;
     } else {
+        result.skipped += candidatesToApply.length - toApply.length;
         let applyErrors = 0;
         let firstError: string | null = null;
         for (const r of toApply) {
@@ -202,7 +279,7 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
         }
         result.errors += applyErrors;
         if (applyErrors > 0) {
-            await alert('outbox_failed', { source: 'reconcile', errors: applyErrors, firstError });
+            await alert('reconcile_failed', { source: 'reconcile', errors: applyErrors, firstError }, REPEATING);
         }
         // Confirmation lifts the pause only when every correction went through.
         if (mode === 'confirmed' && applyErrors === 0) {
