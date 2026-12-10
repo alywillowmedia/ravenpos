@@ -2,6 +2,7 @@
 // in Deno and under Vitest. The HMAC check is the only gate: the endpoint has no JWT.
 
 import { shopDomain } from './client.ts'
+import { STORE_NAME_PATTERN } from './types.ts'
 import { SyncDbError, type SyncDb } from './types.ts'
 
 export type WebhookDeps = { db: SyncDb; clientSecret: string; now: () => number }
@@ -93,7 +94,8 @@ export async function handleInventoryWebhook(
     }
 
     const config = await db.getConfig()
-    if (!config) return { status: 200, outcome: 'no_config' }
+    // A stored name that is not a plain handle is not a usable config (a 500 would make Shopify retry forever).
+    if (!config || !STORE_NAME_PATTERN.test(config.storeName)) return { status: 200, outcome: 'no_config' }
 
     const shop = (h['x-shopify-shop-domain'] ?? '').trim().toLowerCase()
     if (shop !== shopDomain(config.storeName)) return { status: 401, outcome: 'wrong_shop' }

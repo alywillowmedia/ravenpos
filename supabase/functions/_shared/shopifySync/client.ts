@@ -173,7 +173,7 @@ function assertStoreName(storeName: string): string {
 
 /** The shop's canonical host name, for comparing against the webhook shop-domain header. */
 export function shopDomain(storeName: string): string {
-    return `${assertStoreName(storeName.trim().toLowerCase())}.myshopify.com`;
+    return `${assertStoreName(storeName)}.myshopify.com`;
 }
 
 type Runner = (operationName: string, variables: Record<string, unknown>) => Promise<Json>;

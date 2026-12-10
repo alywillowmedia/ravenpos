@@ -62,8 +62,9 @@ describe('verifyHmac', () => {
     it('never verifies against an empty secret', async () => {
         expect(await verifyHmac('abc', sign('abc', ''), '')).toBe(false);
     });
-    it('shopDomain trims and lower-cases', () => {
-        expect(shopDomain(' Demo ')).toBe('demo.myshopify.com');
+    it('shopDomain validates the raw name and does not normalise it', () => {
+        expect(shopDomain('demo')).toBe('demo.myshopify.com');
+        expect(() => shopDomain(' Demo ')).toThrow();
     });
 });
 
@@ -118,6 +119,13 @@ describe('handleInventoryWebhook', () => {
         expect(await t.send(payload(), { 'x-shopify-shop-domain': 'other.myshopify.com' })).toEqual({ status: 401, outcome: 'wrong_shop' });
         expect(t.db.insert).not.toHaveBeenCalled();
         expect((await t.send(payload(), { 'x-shopify-shop-domain': ' DEMO.MyShopify.com ' })).outcome).toBe('applied');
+    });
+
+    it('a stored store name that fails validation is treated as no usable config (200 no_config), after the signature check', async () => {
+        const t = setup({ cfg: { ...config, storeName: 'Bad Name.example/x' } });
+        expect(await t.send(payload())).toEqual({ status: 200, outcome: 'no_config' });
+        expect(t.db.insert).not.toHaveBeenCalled();
+        expect(await t.send(payload(), { 'x-shopify-hmac-sha256': 'bm9wZQ==' })).toEqual({ status: 401, outcome: 'bad_signature' });
     });
 
     it('answers 200 no_config and inserts nothing without an active config', async () => {

@@ -3,24 +3,26 @@
 
 -- ---------------------------------------------------------------------------
 -- shopify_config: tied to one consignor, paused by default, admin-only.
--- The table is empty in production; any leftover rows predate the new shape and
--- are removed before the NOT NULL column is added (only on the first run).
+-- Rows written by the old setup page are kept: on the first run they are attributed to the
+-- Alywillow consignor and deactivated (the old integration's settings are not this feature's
+-- config); nothing is deleted. The consignor column is added nullable first so existing rows
+-- cannot abort the NOT NULL step.
 -- ---------------------------------------------------------------------------
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1 FROM information_schema.columns
-    WHERE table_schema = 'public' AND table_name = 'shopify_config' AND column_name = 'consignor_id'
-  ) THEN
-    DELETE FROM public.shopify_config;
-  END IF;
-END $$;
+ALTER TABLE public.shopify_config
+  ADD COLUMN IF NOT EXISTS consignor_id uuid REFERENCES public.consignors(id);
+
+UPDATE public.shopify_config
+SET consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8',
+    is_active = false
+WHERE consignor_id IS NULL;
+
+ALTER TABLE public.shopify_config ALTER COLUMN consignor_id SET NOT NULL;
+ALTER TABLE public.shopify_config DROP CONSTRAINT IF EXISTS shopify_config_consignor_is_alywillow;
+ALTER TABLE public.shopify_config
+  ADD CONSTRAINT shopify_config_consignor_is_alywillow
+  CHECK (consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8');
 
 ALTER TABLE public.shopify_config
-  ADD COLUMN IF NOT EXISTS consignor_id uuid NOT NULL
-    REFERENCES public.consignors(id)
-    CONSTRAINT shopify_config_consignor_is_alywillow
-      CHECK (consignor_id = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8'),
   ADD COLUMN IF NOT EXISTS sync_paused boolean NOT NULL DEFAULT true,
   ADD COLUMN IF NOT EXISTS paused_reason text,
   ADD COLUMN IF NOT EXISTS paused_at timestamptz,
@@ -55,6 +57,28 @@ WITH CHECK (public.is_admin());
 ALTER TABLE public.items
   ADD COLUMN IF NOT EXISTS shopify_available integer,
   ADD COLUMN IF NOT EXISTS shopify_level_updated_at timestamptz;
+
+-- items.shopify_inventory_item_id is a legacy column (migration 013) that the old import may have
+-- filled. Duplicates would abort the unique index; say so plainly (counts only) instead of
+-- failing with a bare index error. Nothing is changed or deleted here.
+DO $$
+DECLARE
+  v_dupes integer;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname = 'public' AND indexname = 'items_shopify_inventory_item_id_key'
+  ) THEN
+    SELECT COUNT(*) INTO v_dupes FROM (
+      SELECT shopify_inventory_item_id FROM public.items
+      WHERE shopify_inventory_item_id IS NOT NULL
+      GROUP BY shopify_inventory_item_id HAVING COUNT(*) > 1
+    ) d;
+    IF v_dupes > 0 THEN
+      RAISE EXCEPTION 'Cannot add the unique Shopify inventory item index: % inventory item ids are shared by several items. Resolve the legacy duplicates first.', v_dupes;
+    END IF;
+  END IF;
+END $$;
 
 CREATE UNIQUE INDEX IF NOT EXISTS items_shopify_inventory_item_id_key
   ON public.items (shopify_inventory_item_id)

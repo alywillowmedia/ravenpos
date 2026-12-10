@@ -12,6 +12,7 @@ import {
     readBodyLimited,
     type AdminDeps,
 } from '../../supabase/functions/_shared/shopifySync/admin.ts';
+import { normalizeStoreName } from '../../supabase/functions/_shared/shopifySync/types.ts';
 import { isAdminCaller } from '../../supabase/functions/_shared/shopifySync/auth.ts';
 import type { ShopifyClient } from '../../supabase/functions/_shared/shopifySync/client.ts';
 import {
@@ -249,7 +250,7 @@ describe('input validation rejects before any database or Shopify call', () => {
     const cases: [string, string | undefined, Record<string, unknown>][] = [
         ['unknown action', 'drop_tables', {}],
         ['missing action', undefined, {}],
-        ...['', 'A', '-x', 'a.b', 'evil.com/x', 'a b', 'a?b', 'x#y', 'ab@cd', longStore].map(
+        ...['', '-x', 'a.b', 'evil.com/x', 'a b', 'a?b', 'x#y', 'ab@cd', longStore].map(
             (s): [string, string, Record<string, unknown>] => [`locations storeName ${JSON.stringify(s.slice(0, 20))}`, 'locations', { storeName: s }],
         ),
         ['locations storeName number', 'locations', { storeName: 5 }],
@@ -359,6 +360,39 @@ describe('locations', () => {
             },
         });
         await expect(run(t, 'locations', { storeName: 'new-shop' })).rejects.not.toBeInstanceOf(AdminActionError);
+    });
+});
+
+describe('store name normalisation', () => {
+    it.each([
+        ['Alywillow', 'alywillow'],
+        [' alywillow.myshopify.com ', 'alywillow'],
+        ['https://alywillow.myshopify.com/', 'alywillow'],
+        ['HTTP://Alywillow.MyShopify.com/admin/settings', 'alywillow'],
+        ['alywillow', 'alywillow'],
+        ['bad name!', 'bad name!'],
+        ['evil.example/x#', 'evil.example'],
+    ])('%j -> %j', (input, output) => {
+        expect(normalizeStoreName(input)).toBe(output);
+    });
+
+    it('save_config stores the normalised name', async () => {
+        const t = setup({ config: null });
+        await run(t, 'save_config', { storeName: ' Alywillow.myshopify.com ', locationId: '1', locationName: 'L' });
+        expect(t.inserts[0].row.store_name).toBe('alywillow');
+    });
+
+    it('locations builds the client for the normalised name', async () => {
+        const t = setup({ config: null });
+        await run(t, 'locations', { storeName: 'https://Alywillow.myshopify.com/' });
+        expect(t.createShopify).toHaveBeenCalledWith('alywillow');
+    });
+
+    it('a name that is still invalid after normalising is a 400 before any call', async () => {
+        const t = setup();
+        await adminError(run(t, 'locations', { storeName: 'bad name!' }));
+        await adminError(run(t, 'save_config', { storeName: 'evil.example/x#', locationId: '1', locationName: 'L' }));
+        expect(t.log).toEqual([]);
     });
 });
 
@@ -949,13 +983,24 @@ describe('resume, status and outbox repair', () => {
         ['retry_outbox', {}, 'retry_shopify_outbox'],
         ['resolve_outbox', { resolution: 'delivered' }, 'resolve_shopify_outbox'],
         ['void_outbox', { reason: 'r' }, 'void_shopify_outbox'],
-    ])('%s refuses a row of another vendor, a row without an item, or an unknown row, with no RPC', async (action, extra, rpcName) => {
-        for (const n of [8, 9, 999]) {
+    ])('%s refuses a row of another vendor or an unknown row, with no RPC', async (action, extra, rpcName) => {
+        for (const n of [8, 999]) {
             const t = setup({ tables: outboxTables() });
             const err = await adminError(run(t, action, { id: id(n), ...extra }));
             expect(err).toMatchObject({ message: 'Outbox row not found', status: 400 });
             expect(t.calls(rpcName)).toEqual([]);
         }
+    });
+
+    it('a row whose item was deleted can still be resolved or voided, but not retried', async () => {
+        const t = setup({ tables: outboxTables() });
+        await run(t, 'resolve_outbox', { id: id(9), resolution: 'delivered' });
+        await run(t, 'void_outbox', { id: id(9), reason: 'item deleted' });
+        expect(t.calls('resolve_shopify_outbox')).toHaveLength(1);
+        expect(t.calls('void_shopify_outbox')).toHaveLength(1);
+        const err = await adminError(run(t, 'retry_outbox', { id: id(9) }));
+        expect(err.message).toBe('Outbox row not found');
+        expect(t.calls('retry_shopify_outbox')).toEqual([]);
     });
 
     it('retry_outbox, resolve_outbox and void_outbox pass the id (and resolution) to their RPCs', async () => {

@@ -542,7 +542,7 @@ describe('store name validation', () => {
         ).toThrowError(ShopifyDefinitiveError);
         expect(fetchSpy).not.toHaveBeenCalled();
     });
-    it.each(bad.filter((s) => s !== 'Demo' && s !== 'demo '))('shopDomain refuses %j', (storeName) => {
+    it.each(bad)('shopDomain refuses %j (no normalising: the raw value must already be valid)', (storeName) => {
         expect(() => shopDomain(storeName)).toThrowError(ShopifyDefinitiveError);
     });
     it('accepts a valid name of 60 characters', () => {

@@ -6,7 +6,7 @@ import { emailAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
 import { ensureInventoryWebhook, runReconcile, type ReconcileDeps } from './reconcile.ts';
-import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, type SyncConfig, type SyncDb } from './types.ts';
+import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, normalizeStoreName, type SyncConfig, type SyncDb } from './types.ts';
 
 /** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
 export class AdminActionError extends Error {
@@ -143,8 +143,10 @@ function reasonText(params: Record<string, unknown>): string {
 }
 
 function storeNameOf(params: Record<string, unknown>): string {
-    const v = params.storeName;
-    if (typeof v !== 'string' || !STORE_NAME_PATTERN.test(v)) fail('storeName must be lower-case letters, digits and hyphens');
+    const raw = params.storeName;
+    // 'Alywillow.myshopify.com' pasted from the browser is accepted and reduced to the handle.
+    const v = typeof raw === 'string' ? normalizeStoreName(raw) : null;
+    if (v === null || !STORE_NAME_PATTERN.test(v)) fail('storeName must be a Shopify store handle (letters, digits and hyphens)');
     return v;
 }
 
@@ -270,10 +272,13 @@ function isAdminMessage(e: unknown): e is SyncDbError {
 }
 
 /** The outbox row's item must belong to the configured consignor; otherwise it is reported as not found. */
-async function requireOwnedOutboxRow(deps: AdminDeps, outboxId: string): Promise<void> {
+async function requireOwnedOutboxRow(deps: AdminDeps, outboxId: string, allowDeletedItem = false): Promise<void> {
     const config = await requireConfig(deps);
     const row = await deps.db.selectOne<{ item_id: string | null }>('shopify_outbox', { id: outboxId }, 'id, item_id');
-    const owned = row?.item_id
+    if (!row) fail('Outbox row not found');
+    // Outbox rows are only ever created for the configured vendor's items; one whose item was deleted stays cleanable.
+    if (row.item_id === null && allowDeletedItem) return;
+    const owned = row.item_id
         ? await deps.db.selectOne<{ id: string }>('items', { id: row.item_id, consignor_id: config.consignorId }, 'id')
         : null;
     if (!owned) fail('Outbox row not found');
@@ -335,12 +340,12 @@ async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
             await deps.db.rpc('retry_shopify_outbox', { p_id: req.id });
             return { retried: true };
         case 'resolve_outbox':
-            await requireOwnedOutboxRow(deps, req.id);
+            await requireOwnedOutboxRow(deps, req.id, true);
             await deps.db.rpc('resolve_shopify_outbox', { p_id: req.id, p_resolution: req.resolution });
             return { resolved: true };
         case 'void_outbox':
             // void_shopify_outbox takes no reason; it is validated so the screen cannot skip it, and logged by the entry point.
-            await requireOwnedOutboxRow(deps, req.id);
+            await requireOwnedOutboxRow(deps, req.id, true);
             await deps.db.rpc('void_shopify_outbox', { p_id: req.id });
             return { voided: true };
         case 'status': {

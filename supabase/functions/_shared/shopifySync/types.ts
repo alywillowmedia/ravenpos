@@ -6,6 +6,20 @@ export const ALYWILLOW_CONSIGNOR_ID = '3b8c16cc-b807-4c03-a9ed-de7bdb74ead8';
 /** A Shopify store handle: it is interpolated into a host name, so nothing else may reach the client. Mirrors the CHECK on shopify_config.store_name. */
 export const STORE_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,59}$/;
 
+/**
+ * What an admin typed ('Alywillow', 'x.myshopify.com', 'https://x.myshopify.com/') reduced to a handle:
+ * trim, lower-case, drop a leading http(s)://, everything from the first '/', and '.myshopify.com'.
+ * The result may still be invalid; STORE_NAME_PATTERN decides. Mirrors shopify_normalize_store_name in SQL.
+ */
+export function normalizeStoreName(input: string): string {
+    return input
+        .trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/\/.*$/, '')
+        .replace(/\.myshopify\.com$/, '');
+}
+
 export const ALLOWED_SCOPES = ['read_products', 'read_inventory', 'write_inventory', 'read_locations'] as const;
 
 export const ALLOWED_OPERATIONS = [

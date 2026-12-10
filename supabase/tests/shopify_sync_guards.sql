@@ -54,22 +54,50 @@ SELECT lives_ok(
   'shopify_config accepts Alywillow'
 );
 
-SELECT throws_ok(
-  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
-           VALUES ('evil.example/x#', 'loc-1', %L, FALSE)$$, :'aly'),
-  '23514', NULL,
-  'shopify_config rejects a store name that is not a plain shop handle'
-);
+-- Store-name normaliser: trims, lower-cases, strips scheme, path and .myshopify.com.
+SELECT is(public.shopify_normalize_store_name('Alywillow'), 'alywillow', 'normaliser lower-cases');
+SELECT is(public.shopify_normalize_store_name(' alywillow.myshopify.com '), 'alywillow', 'normaliser trims and strips .myshopify.com');
+SELECT is(public.shopify_normalize_store_name('https://alywillow.myshopify.com/'), 'alywillow', 'normaliser strips scheme and trailing slash');
+SELECT is(public.shopify_normalize_store_name('HTTP://Alywillow.MyShopify.com/admin/x'), 'alywillow', 'normaliser strips scheme, path and domain');
+SELECT is(public.shopify_normalize_store_name('alywillow'), 'alywillow', 'normaliser leaves a plain handle alone');
+SELECT is(public.shopify_normalize_store_name('bad name!'), 'bad name!', 'normaliser returns a non-conforming name unchanged (the constraint decides)');
+SELECT is(has_function_privilege('anon', 'public.shopify_normalize_store_name(text)', 'EXECUTE'), FALSE, 'anon cannot execute the normaliser');
+SELECT is(has_function_privilege('authenticated', 'public.shopify_normalize_store_name(text)', 'EXECUTE'), FALSE, 'authenticated cannot execute the normaliser');
+SELECT is(has_function_privilege('service_role', 'public.shopify_normalize_store_name(text)', 'EXECUTE'), TRUE, 'service_role can execute the normaliser');
+
+-- The store-name constraint covers ACTIVE rows only (legacy inactive rows may keep odd names).
 SELECT throws_ok(
   $$UPDATE public.shopify_config SET store_name = 'Bad Name' WHERE is_active$$,
   '23514', NULL,
-  'shopify_config rejects updating the store name to an invalid one'
+  'an active config cannot be updated to an invalid store name'
 );
 SELECT lives_ok(
   $$UPDATE public.shopify_config SET store_name = 'good-shop-2' WHERE is_active$$,
-  'shopify_config accepts a valid store name'
+  'an active config accepts a valid store name'
 );
-UPDATE public.shopify_config SET store_name = 'shoptest' WHERE is_active;
+UPDATE public.shopify_config SET store_name = 'shoptest', is_active = FALSE WHERE is_active;
+SELECT throws_ok(
+  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+           VALUES ('evil.example/x#', 'loc-1', %L, TRUE)$$, :'aly'),
+  '23514', NULL,
+  'an active config cannot be inserted with an invalid store name'
+);
+SELECT lives_ok(
+  format($$INSERT INTO public.shopify_config (store_name, location_id, consignor_id, is_active)
+           VALUES ('Https://Legacy.example/x', 'loc-9', %L, FALSE)$$, :'aly'),
+  'an inactive legacy row with an odd store name is accepted'
+);
+SELECT lives_ok(
+  $$UPDATE public.shopify_config SET location_name = 'renamed', sync_paused = TRUE WHERE store_name = 'Https://Legacy.example/x'$$,
+  'another column of that inactive row can still be updated'
+);
+SELECT throws_ok(
+  $$UPDATE public.shopify_config SET is_active = TRUE WHERE store_name = 'Https://Legacy.example/x'$$,
+  '23514', NULL,
+  'that row cannot be activated while its name is invalid'
+);
+DELETE FROM public.shopify_config WHERE store_name = 'Https://Legacy.example/x';
+UPDATE public.shopify_config SET is_active = TRUE WHERE store_name = 'shoptest';
 
 SELECT is(
   (SELECT sync_paused FROM public.shopify_config WHERE is_active),
