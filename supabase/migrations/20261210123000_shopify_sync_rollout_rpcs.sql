@@ -47,6 +47,10 @@ CREATE TRIGGER items_shopify_sync_fields_guard
 REVOKE ALL ON FUNCTION public.items_shopify_sync_fields_guard() FROM PUBLIC, anon, authenticated;
 
 ALTER TABLE public.shopify_sync_snapshots ADD COLUMN IF NOT EXISTS note text;
+-- Set on a pre-restore batch's rows for every item that restore rolled back or whose
+-- outbox rows it voided or un-voided, so restoring that batch (the undo) covers them.
+ALTER TABLE public.shopify_sync_snapshots
+  ADD COLUMN IF NOT EXISTS restore_touched boolean NOT NULL DEFAULT false;
 
 -- Voiding bookkeeping, so a restore of a pre-restore snapshot can bring voided rows back.
 ALTER TABLE public.shopify_outbox
@@ -244,11 +248,17 @@ $$;
 --     restore voided, when this batch is that restore's pre-restore snapshot;
 --  9. item updates (ids nulled first so swapped ids cannot hit the unique index) + sync_log;
 -- 10. void step (when requested), only for the items this call actually restores
---     (v_targets), skipping rows un-voided in this call. Un-void (step 8) covers every
---     row stamped with p_batch_id on an item of the configured consignor, restored or not.
--- Only items whose sync state changed since the snapshot (ids or sync_enabled differ) or
--- that have outbox rows created after it are touched; never-synced items keep their
--- quantity. Writes carry sync_origin = 'shopify' so nothing is queued.
+--     (v_targets), only rows created after that item's snapshot row (older rows are part
+--     of the snapshot state: q_snap = available_snap + undelivered_snap), skipping rows
+--     un-voided in this call;
+-- 11. mark restore_touched on the new pre-restore batch for every item rolled back or with
+--     a row voided or un-voided here, so restoring that batch (the undo) covers exactly them.
+-- The restore set: items whose sync state changed since the snapshot (ids or sync_enabled
+-- differ), that have outbox rows created after it, whose snapshot row is restore_touched,
+-- or that have rows stamped voided_by_restore_batch = p_batch_id. Un-void (step 8) is
+-- limited to the restore set, so every item with a row un-voided is also restored.
+-- Never-synced items keep their quantity. Writes carry sync_origin = 'shopify' so nothing
+-- is queued.
 -- ---------------------------------------------------------------------------
 DROP FUNCTION IF EXISTS public.restore_shopify_sync_snapshot(uuid, boolean);
 CREATE OR REPLACE FUNCTION public.restore_shopify_sync_snapshot(
@@ -268,7 +278,9 @@ DECLARE
   v_set uuid[];
   v_targets uuid[];
   v_unvoided_ids uuid[];
+  v_unvoided_items uuid[];
   v_unvoided integer;
+  v_voided_items uuid[] := ARRAY[]::uuid[];
   v_voided integer := 0;
   v_reason text;
 BEGIN
@@ -309,6 +321,11 @@ BEGIN
          IS DISTINCT FROM COALESCE((s.item_row->>'sync_enabled')::boolean, false)
       OR EXISTS (SELECT 1 FROM public.shopify_outbox o
                  WHERE o.item_id = i.id AND o.created_at > s.created_at)
+      OR s.restore_touched
+      OR EXISTS (SELECT 1 FROM public.shopify_outbox o
+                 WHERE o.item_id = i.id
+                   AND o.status = 'voided'
+                   AND o.voided_by_restore_batch = p_batch_id)
     );
 
   PERFORM 1 FROM public.items WHERE id = ANY (v_set) ORDER BY id FOR UPDATE;
@@ -359,12 +376,15 @@ BEGIN
         voided_by_restore_batch = NULL
     WHERE o.status = 'voided'
       AND o.voided_by_restore_batch = p_batch_id
+      AND o.item_id = ANY (v_set)
       AND EXISTS (SELECT 1 FROM public.items it
                   WHERE it.id = o.item_id AND it.consignor_id = v_consignor)
-    RETURNING o.id
+    RETURNING o.id, o.item_id
   )
-  SELECT COALESCE(array_agg(id), ARRAY[]::uuid[]), COUNT(*)::integer
-  INTO v_unvoided_ids, v_unvoided FROM u;
+  SELECT COALESCE(array_agg(id), ARRAY[]::uuid[]),
+         COALESCE(array_agg(DISTINCT item_id), ARRAY[]::uuid[]),
+         COUNT(*)::integer
+  INTO v_unvoided_ids, v_unvoided_items, v_unvoided FROM u;
 
   SELECT COALESCE(array_agg(i.id ORDER BY i.id), ARRAY[]::uuid[]) INTO v_targets
   FROM public.shopify_sync_snapshots s
@@ -432,13 +452,26 @@ BEGIN
           status = 'voided',
           voided_at = now(),
           voided_by_restore_batch = v_pre
-      WHERE o.status IN ('pending', 'failed', 'needs_review')
+      FROM public.shopify_sync_snapshots s
+      WHERE s.batch_id = p_batch_id
+        AND s.item_id = o.item_id
+        AND o.created_at > s.created_at
+        AND o.status IN ('pending', 'failed', 'needs_review')
         AND NOT (o.id = ANY (v_unvoided_ids))
         AND o.item_id = ANY (v_targets)
-      RETURNING 1
+      RETURNING o.item_id
     )
-    SELECT COUNT(*)::integer INTO v_voided FROM v;
+    SELECT COALESCE(array_agg(DISTINCT item_id), ARRAY[]::uuid[]), COUNT(*)::integer
+    INTO v_voided_items, v_voided FROM v;
   END IF;
+
+  -- Record what this call touched on its own pre-restore batch (the undo's input).
+  UPDATE public.shopify_sync_snapshots
+  SET restore_touched = true
+  WHERE batch_id = v_pre
+    AND (item_id = ANY (v_targets)
+         OR item_id = ANY (v_voided_items)
+         OR item_id = ANY (v_unvoided_items));
 
   RETURN jsonb_build_object(
     'restored', v_count,

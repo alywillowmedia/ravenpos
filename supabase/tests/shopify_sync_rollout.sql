@@ -26,6 +26,11 @@ SELECT * FROM no_plan();
 \set rh 'c5000000-0000-0000-0000-000000000036'
 \set rf 'c5000000-0000-0000-0000-000000000037'
 \set rt 'c5000000-0000-0000-0000-000000000038'
+\set zz 'c5000000-0000-0000-0000-000000000041'
+\set xx 'c5000000-0000-0000-0000-000000000042'
+\set yy 'c5000000-0000-0000-0000-000000000043'
+\set vv 'c5000000-0000-0000-0000-000000000044'
+\set ww 'c5000000-0000-0000-0000-000000000045'
 \set admin_id 'c5000000-0000-0000-0000-000000000021'
 
 -- Shared-database hygiene (rolled back).
@@ -538,9 +543,11 @@ INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
 INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
   shopify_product_id, shopify_variant_id, shopify_inventory_item_id, shopify_available)
 VALUES (:'rt', :'aly', 'SHOPTEST-U6', 'Untouched synced rt', 5, 7, TRUE, 'p-UT', 'v-UT', 'inv-UT', 8);
-INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status)
-VALUES ('c5000000-0000-0000-0000-0000000000b5', :'rt', 'inv-UT', -1, 'pending');
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, created_at)
+VALUES ('c5000000-0000-0000-0000-0000000000b5', :'rt', 'inv-UT', -1, 'pending', now() - interval '2 hours');
 SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batchu \gset
+-- Rows created below count as "after" the snapshot; rt's row (2 hours old) predates it.
+UPDATE public.shopify_sync_snapshots SET created_at = now() - interval '1 hour' WHERE batch_id = :'batchu';
 SELECT is(public.link_shopify_items(:'batchu'::uuid, jsonb_build_array(
   jsonb_build_object('item_id', :'ru', 'shopify_product_id', 'p-U1', 'shopify_variant_id', 'v-U1', 'shopify_inventory_item_id', 'inv-U1'),
   jsonb_build_object('item_id', :'rn', 'shopify_product_id', 'p-U2', 'shopify_variant_id', 'v-U2', 'shopify_inventory_item_id', 'inv-U2'),
@@ -604,7 +611,8 @@ SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-00
   'a restore does not void the row of a synced item it leaves alone');
 SELECT is(public.shopify_undelivered_delta(:'rt'::uuid), -1, 'untouched synced item keeps its undelivered delta');
 SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'rt'), TRUE, 'untouched synced item stays synced');
--- Simulate rows stamped by the restore on items outside the undo's restore set.
+-- Simulate rows stamped by the restore on items it did not touch (rt: configured consignor;
+-- ro: another vendor). A stamped row pulls its item into the undo's restore set.
 UPDATE public.shopify_outbox
 SET status = 'voided', voided_from_status = 'pending', voided_at = now(), voided_by_restore_batch = :'pre6'
 WHERE id = 'c5000000-0000-0000-0000-0000000000b5';
@@ -613,9 +621,11 @@ VALUES ('c5000000-0000-0000-0000-0000000000b6', :'ro', 'inv-RO', -1, 'voided', '
 
 -- Undo: restoring the pre-restore batch brings back state AND rows.
 SELECT public.restore_shopify_sync_snapshot(:'pre6'::uuid, FALSE) AS res7 \gset
-SELECT is((:'res7'::jsonb)->>'unvoided', '4', 'undo un-voids the rows the restore voided (ru, rn, rs, and rt outside its restore set)');
+SELECT is((:'res7'::jsonb)->>'unvoided', '4', 'undo un-voids the rows the restore voided (ru, rn, rs, and the stamped rt row)');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b5'), 'pending',
-  'undo un-voids a row of a configured-consignor item that is not in its restore set');
+  'undo un-voids a stamped row of a configured-consignor item the restore did not roll back');
+SELECT is((SELECT quantity::text || '/' || sync_enabled::text FROM public.items WHERE id = :'rt'), '7/true',
+  'rt (in the undo set only through its stamped row) keeps its state');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000b6'), 'voided',
   'undo does not un-void a row of another consignor item');
 SELECT is((:'res7'::jsonb)->>'voided', '0', 'undo without void voids nothing');
@@ -639,6 +649,116 @@ SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-00
 SELECT lives_ok(format($f$SELECT public.void_shopify_outbox(%L::uuid)$f$, (SELECT id FROM public.shopify_outbox WHERE item_id = :'ru' AND status = 'pending')), 'ru row voided by hand');
 SELECT lives_ok($$SELECT public.void_shopify_outbox('c5000000-0000-0000-0000-0000000000b4')$$, 'rs row voided by hand');
 SELECT lives_ok($$SELECT public.void_shopify_outbox('c5000000-0000-0000-0000-0000000000b5')$$, 'rt row voided by hand');
+
+-- ---------------------------------------------------------------------------
+-- Undo restores exactly what the restore touched (restore_touched), and the void
+-- step leaves rows that predate the snapshot alone.
+--  zz: synced (10 / available 10), sold after the snapshot.
+--  xx: synced (9 / available 10) with a -1 row created before the snapshot; unchanged after.
+--  yy: unlinked at the snapshot; linked, enabled and sold after it.
+--  vv: synced (9 / available 10) with a -1 row before the snapshot, sold again after it.
+--  ww: never synced, untouched.
+-- ---------------------------------------------------------------------------
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled,
+  shopify_product_id, shopify_variant_id, shopify_inventory_item_id, shopify_available) VALUES
+  (:'zz', :'aly', 'SHOPTEST-T1', 'Touched zz', 5, 10, TRUE, 'p-ZZ', 'v-ZZ', 'inv-ZZ', 10),
+  (:'xx', :'aly', 'SHOPTEST-T2', 'Touched xx', 5, 9, TRUE, 'p-XX', 'v-XX', 'inv-XX', 10),
+  (:'vv', :'aly', 'SHOPTEST-T4', 'Touched vv', 5, 9, TRUE, 'p-VV', 'v-VV', 'inv-VV', 10);
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  (:'yy', :'aly', 'SHOPTEST-T3', 'Touched yy', 5, 6),
+  (:'ww', :'aly', 'SHOPTEST-T5', 'Untouched ww', 5, 4);
+INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, created_at) VALUES
+  ('c5000000-0000-0000-0000-0000000000c1', :'xx', 'inv-XX', -1, 'pending', now() - interval '2 hours'),
+  ('c5000000-0000-0000-0000-0000000000c2', :'vv', 'inv-VV', -1, 'pending', now() - interval '2 hours');
+SELECT public.snapshot_shopify_sync('[]'::jsonb) AS batcht \gset
+UPDATE public.shopify_sync_snapshots SET created_at = now() - interval '1 hour' WHERE batch_id = :'batcht';
+
+SELECT is(public.link_shopify_items(:'batcht'::uuid, jsonb_build_array(
+  jsonb_build_object('item_id', :'yy', 'shopify_product_id', 'p-YY', 'shopify_variant_id', 'v-YY', 'shopify_inventory_item_id', 'inv-YY'))),
+  1, 'yy linked after the snapshot');
+SELECT is((public.enable_shopify_item_sync(:'yy'::uuid, 6, now()))->>'outcome', 'applied', 'yy enabled at 6');
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
+SELECT is(public.adjust_synced_item_quantity(:'zz'::uuid, -1, 'scan'), 9, 'zz sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'yy'::uuid, -1, 'scan'), 5, 'yy sold: 5');
+SELECT is(public.adjust_synced_item_quantity(:'vv'::uuid, -1, 'scan'), 8, 'vv sold again: 8');
+RESET ROLE;
+SELECT id AS zrow FROM public.shopify_outbox WHERE item_id = :'zz' \gset
+SELECT id AS yrow FROM public.shopify_outbox WHERE item_id = :'yy' \gset
+SELECT id AS vrow FROM public.shopify_outbox WHERE item_id = :'vv' AND id <> 'c5000000-0000-0000-0000-0000000000c2' \gset
+
+SELECT public.restore_shopify_sync_snapshot(:'batcht'::uuid, TRUE) AS rest \gset
+SELECT (:'rest'::jsonb)->>'pre_restore_batch_id' AS pret \gset
+SELECT is((:'rest'::jsonb)->>'restored', '3', 'restore rolls back zz, yy and vv');
+SELECT is((:'rest'::jsonb)->>'voided', '3', 'restore voids only the rows created after the snapshot (zz, yy, vv)');
+-- Intermediate state.
+SELECT is((SELECT quantity::text || '/' || sync_enabled::text FROM public.items WHERE id = :'zz'), '10/true', 'zz back at the snapshot (10, synced)');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = :'zrow'), 'voided', 'zz sale row voided');
+SELECT is((SELECT quantity::text || '/' || sync_enabled::text || '/' || shopify_inventory_item_id FROM public.items WHERE id = :'xx'),
+  '9/true/inv-XX', 'xx unchanged by the restore');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000c1'), 'pending',
+  'xx row that predates the snapshot stays pending');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'yy'), FALSE, 'yy disabled by the restore');
+SELECT is((SELECT shopify_inventory_item_id FROM public.items WHERE id = :'yy'), NULL, 'yy unlinked by the restore');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'yy'), 6, 'yy back at the snapshot quantity');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = :'yrow'), 'voided', 'yy row voided');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'vv'), 9, 'vv back at the snapshot quantity');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000c2'), 'pending',
+  'vv row that predates the snapshot stays pending (target item)');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = :'vrow'), 'voided', 'vv row created after the snapshot is voided');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'vv'),
+  (SELECT shopify_available FROM public.items WHERE id = :'vv') + public.shopify_undelivered_delta(:'vv'::uuid),
+  'restored vv satisfies the invariant (9 = 10 + -1)');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'xx'),
+  (SELECT shopify_available FROM public.items WHERE id = :'xx') + public.shopify_undelivered_delta(:'xx'::uuid),
+  'untouched xx satisfies the invariant (9 = 10 + -1)');
+
+-- restore_touched on the pre-restore batch.
+SELECT is((SELECT restore_touched FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND item_id = :'zz'), TRUE, 'restore_touched set for zz');
+SELECT is((SELECT restore_touched FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND item_id = :'yy'), TRUE, 'restore_touched set for yy');
+SELECT is((SELECT restore_touched FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND item_id = :'vv'), TRUE, 'restore_touched set for vv');
+SELECT is((SELECT restore_touched FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND item_id = :'xx'), FALSE, 'restore_touched not set for xx');
+SELECT is((SELECT restore_touched FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND item_id = :'ww'), FALSE, 'restore_touched not set for untouched ww');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_sync_snapshots WHERE batch_id = :'pret' AND restore_touched), 3,
+  'restore_touched set on exactly the three touched items');
+
+-- Undo.
+SELECT public.restore_shopify_sync_snapshot(:'pret'::uuid, FALSE) AS resu \gset
+SELECT is((:'resu'::jsonb)->>'restored', '3', 'undo rolls back zz, yy and vv');
+SELECT is((:'resu'::jsonb)->>'unvoided', '3', 'undo un-voids the three rows');
+-- zz (the reproduction).
+SELECT is((SELECT quantity FROM public.items WHERE id = :'zz'), 9, 'undo: zz quantity 9');
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'zz'), TRUE, 'undo: zz synced');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = :'zrow'), 'pending', 'undo: zz -1 row pending');
+SELECT is(public.shopify_undelivered_delta(:'zz'::uuid), -1, 'undo: zz undelivered -1');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'zz'),
+  (SELECT shopify_available FROM public.items WHERE id = :'zz') + public.shopify_undelivered_delta(:'zz'::uuid),
+  'undo: zz invariant holds (9 = 10 + -1)');
+-- xx: exactly as it started.
+SELECT is((SELECT quantity::text || '/' || sync_enabled::text || '/' || shopify_product_id || '/' || shopify_variant_id || '/' || shopify_inventory_item_id
+           FROM public.items WHERE id = :'xx'), '9/true/p-XX/v-XX/inv-XX', 'undo: xx as it started');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000c1'), 'pending', 'undo: xx row pending');
+SELECT is(public.shopify_undelivered_delta(:'xx'::uuid), -1, 'undo: xx undelivered -1');
+-- yy: exactly as before the restore.
+SELECT is((SELECT quantity::text || '/' || sync_enabled::text || '/' || shopify_product_id || '/' || shopify_variant_id || '/' || shopify_inventory_item_id
+           FROM public.items WHERE id = :'yy'), '5/true/p-YY/v-YY/inv-YY', 'undo: yy as before the restore');
+SELECT is((SELECT shopify_available FROM public.items WHERE id = :'yy'), 6, 'undo: yy shopify_available back');
+SELECT is((SELECT status FROM public.shopify_outbox WHERE id = :'yrow'), 'pending', 'undo: yy row pending');
+SELECT is(public.shopify_undelivered_delta(:'yy'::uuid), -1, 'undo: yy undelivered -1');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'yy'),
+  (SELECT shopify_available FROM public.items WHERE id = :'yy') + public.shopify_undelivered_delta(:'yy'::uuid),
+  'undo: yy invariant holds (5 = 6 + -1)');
+-- vv.
+SELECT is((SELECT quantity FROM public.items WHERE id = :'vv'), 8, 'undo: vv quantity 8');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'vv' AND status = 'pending'), 2, 'undo: both vv rows pending');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'vv'),
+  (SELECT shopify_available FROM public.items WHERE id = :'vv') + public.shopify_undelivered_delta(:'vv'::uuid),
+  'undo: vv invariant holds (8 = 10 + -2)');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'ww'), 4, 'ww untouched throughout');
+-- Keep later claim assertions exact.
+UPDATE public.shopify_outbox SET status = 'voided'
+WHERE item_id IN (:'zz', :'xx', :'yy', :'vv') AND status = 'pending';
 
 -- ---------------------------------------------------------------------------
 -- Positive control: relink, enable, adjust, resume -> the row is claimed.
