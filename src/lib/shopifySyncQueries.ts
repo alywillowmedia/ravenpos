@@ -5,14 +5,16 @@ import { SHOPIFY_SYNC_CONSIGNOR_ID } from './syncedQuantity';
 
 export const ALERT_COLUMNS = 'id, kind, detail, created_at, acknowledged_at';
 export const QUEUE_COLUMNS =
-    'id, item_id, delta, status, attempts, had_unknown_outcome, last_error, reason, shopify_inventory_item_id, created_at, first_attempt_at, items(sku, name, shopify_product_id, sync_enabled, shopify_inventory_item_id)';
+    'id, item_id, delta, status, attempts, had_unknown_outcome, last_error, reason, created_at, first_attempt_at, items(sku, name, shopify_product_id)';
 export const ACTIVITY_COLUMNS = 'id, item_id, direction, old_quantity, new_quantity, success, error_message, created_at, items(sku, name)';
 export const LINKED_ITEM_COLUMNS = 'id, sku, name, quantity';
 
-/** Statuses read for the queue table: failed and needing review, plus waiting ones (only the stranded ones are listed). */
-export const QUEUE_STATUSES_READ = ['failed', 'needs_review', 'pending'] as const;
+/** Statuses the queue table reads itself. Waiting changes are never read here: the stranded ones come from the server's own list. */
+export const QUEUE_STATUSES_SHOWN = ['failed', 'needs_review'] as const;
 export const ALERT_LIMIT = 50;
-export const QUEUE_LIMIT = 500;
+export const QUEUE_LIMIT = 200;
+/** Rows asked of shopify_stranded_outbox. */
+export const STRANDED_LIMIT = 200;
 export const ACTIVITY_LIMIT = 50;
 /** Rows per request, and the most linked items read in total (more than this shows a message instead of a silent cut). */
 export const PAGE_SIZE = 1000;
@@ -53,17 +55,52 @@ export type QueueRow = {
     had_unknown_outcome: boolean | null;
     last_error: string | null;
     reason: string | null;
-    shopify_inventory_item_id: string | null;
     created_at: string;
     first_attempt_at: string | null;
-    items: {
-        sku: string | null;
-        name: string | null;
-        shopify_product_id: string | null;
-        sync_enabled: boolean | null;
-        shopify_inventory_item_id: string | null;
-    } | null;
+    items: { sku: string | null; name: string | null; shopify_product_id: string | null } | null;
 };
+
+/** A waiting change the server will never send (one row of shopify_stranded_outbox). */
+export type StrandedRow = {
+    id: string;
+    itemId: string | null;
+    sku: string | null;
+    name: string | null;
+    delta: number;
+    createdAt: string;
+    reason: string | null;
+    isReversal: boolean;
+    shopifyInventoryItemId: string;
+    cause: string;
+};
+
+type StrandedDbRow = {
+    id: string;
+    item_id: string | null;
+    sku: string | null;
+    name: string | null;
+    delta: number;
+    created_at: string;
+    reason: string | null;
+    is_reversal: boolean;
+    shopify_inventory_item_id: string;
+    cause: string;
+};
+
+export function mapStrandedRows(rows: StrandedDbRow[] | null | undefined): StrandedRow[] {
+    return (rows ?? []).map((r) => ({
+        id: r.id,
+        itemId: r.item_id,
+        sku: r.sku,
+        name: r.name,
+        delta: r.delta,
+        createdAt: r.created_at,
+        reason: r.reason,
+        isReversal: r.is_reversal === true,
+        shopifyInventoryItemId: r.shopify_inventory_item_id,
+        cause: r.cause,
+    }));
+}
 export type ActivityRow = {
     id: string;
     item_id: string | null;

@@ -17,14 +17,14 @@ import {
     type LinkPreviewData,
 } from '../../src/lib/shopifySyncAdmin';
 import { plainServerText } from '../../src/lib/shopifySyncText';
-import { LINKED_ITEM_MAX, fetchAllPages, linkedItemsFilter } from '../../src/lib/shopifySyncQueries';
+import { LINKED_ITEM_MAX, QUEUE_LIMIT, QUEUE_STATUSES_SHOWN, STRANDED_LIMIT, fetchAllPages, linkedItemsFilter, mapStrandedRows } from '../../src/lib/shopifySyncQueries';
 import { SHOPIFY_SYNC_CONSIGNOR_ID } from '../../src/lib/syncedQuantity';
 import {
     checksMayHaveStopped,
     continueEnablingLabel,
     csvCell,
-    isListedInQueue,
-    isStranded,
+    listCapNotice,
+    strandedCauseText,
     latestSetupSnapshot,
     linkPreviewCsv,
     logDirectionText,
@@ -333,26 +333,47 @@ describe('restoreGate', () => {
 });
 
 
-describe('stranded changes are listed in the queue', () => {
-    const linked = { sync_enabled: true, shopify_inventory_item_id: 'inv1' };
-    it('a waiting change whose item no longer has sync on, or is linked elsewhere, is stranded', () => {
-        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false, shopify_inventory_item_id: 'inv1' } })).toBe(true);
-        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: true, shopify_inventory_item_id: 'inv2' } })).toBe(true);
-        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: null })).toBe(true);
+describe('stranded changes come from the server list', () => {
+    it('the queue reads only failed and needs-review rows itself, never waiting ones', () => {
+        expect([...QUEUE_STATUSES_SHOWN]).toEqual(['failed', 'needs_review']);
+        expect(QUEUE_LIMIT).toBe(200);
+        expect(STRANDED_LIMIT).toBe(200);
     });
-    it('a normal waiting change, a reversal, and rows past waiting are not stranded', () => {
-        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: linked })).toBe(false);
-        expect(isStranded({ status: 'pending', reason: 'reversal', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false } })).toBe(false);
-        expect(isStranded({ status: 'sent', items: { sync_enabled: false } })).toBe(false);
+
+    it('maps the rows the database function returns', () => {
+        const rows = mapStrandedRows([
+            { id: 'a', item_id: 'i', sku: 'S', name: 'N', delta: -2, created_at: '2026-12-10T10:00:00Z', reason: null, is_reversal: false, shopify_inventory_item_id: 'inv', cause: 'sync_off' },
+            { id: 'b', item_id: null, sku: null, name: null, delta: 1, created_at: '2026-12-10T10:01:00Z', reason: 'reversal', is_reversal: true, shopify_inventory_item_id: 'inv2', cause: 'item_gone' },
+        ]);
+        expect(rows).toEqual([
+            { id: 'a', itemId: 'i', sku: 'S', name: 'N', delta: -2, createdAt: '2026-12-10T10:00:00Z', reason: null, isReversal: false, shopifyInventoryItemId: 'inv', cause: 'sync_off' },
+            { id: 'b', itemId: null, sku: null, name: null, delta: 1, createdAt: '2026-12-10T10:01:00Z', reason: 'reversal', isReversal: true, shopifyInventoryItemId: 'inv2', cause: 'item_gone' },
+        ]);
+        expect(mapStrandedRows(null)).toEqual([]);
     });
-    it('the queue lists failed, review and stranded rows only, and a stranded row can be discarded', () => {
-        expect(isListedInQueue({ status: 'failed' })).toBe(true);
-        expect(isListedInQueue({ status: 'needs_review' })).toBe(true);
-        expect(isListedInQueue({ status: 'pending', shopify_inventory_item_id: 'inv1', items: linked })).toBe(false);
-        const stranded = { status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false, shopify_inventory_item_id: 'inv1' } };
-        expect(isListedInQueue(stranded)).toBe(true);
-        expect(queueButtons(stranded).discard.enabled).toBe(true);
-        expect(queueButtons(stranded).retry.enabled).toBe(false);
+
+    it('states the actual cause in words, one per cause the server reports', () => {
+        const texts = ['item_gone', 'not_configured', 'other_vendor', 'sync_off', 'linked_elsewhere'].map(strandedCauseText);
+        expect(new Set(texts).size).toBe(5);
+        expect(strandedCauseText('sync_off')).toMatch(/sync turned off/i);
+        expect(strandedCauseText('linked_elsewhere')).toMatch(/different Shopify item/i);
+        expect(strandedCauseText('other_vendor')).toMatch(/another vendor/i);
+        expect(strandedCauseText('item_gone')).toMatch(/no longer exists/i);
+        for (const t of texts) expect(t).not.toMatch(/_|outbox|reconcile/i);
+        expect(strandedCauseText('brand_new_cause')).toMatch(/never be sent/i);
+    });
+
+    it('a waiting change can be discarded only when the server listed it as stranded', () => {
+        expect(queueButtons({ status: 'pending' }).discard.enabled).toBe(false);
+        expect(queueButtons({ status: 'pending', stranded: false }).discard.enabled).toBe(false);
+        const stranded = queueButtons({ status: 'pending', stranded: true });
+        expect(stranded.discard.enabled).toBe(true);
+        expect([stranded.retry.enabled, stranded.resolve.enabled]).toEqual([false, false]);
+    });
+
+    it('says when a list was cut at its limit', () => {
+        expect(listCapNotice(199, 200, 'failed or needs-review changes')).toBeNull();
+        expect(listCapNotice(200, 200, 'failed or needs-review changes')).toMatch(/Only the newest 200 failed or needs-review changes are shown/);
     });
 });
 

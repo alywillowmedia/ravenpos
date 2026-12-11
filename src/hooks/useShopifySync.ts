@@ -16,20 +16,23 @@ import {
     LINKED_ITEM_COLUMNS,
     QUEUE_COLUMNS,
     QUEUE_LIMIT,
-    QUEUE_STATUSES_READ,
+    QUEUE_STATUSES_SHOWN,
+    STRANDED_LIMIT,
     SNAPSHOT_BATCH_LIMIT,
     fetchAllPages,
     linkedItemsFilter,
+    mapStrandedRows,
     type ActivityRow,
     type AlertRow,
     type LinkedItem,
     type QueueRow,
     type SnapshotBatch,
+    type StrandedRow,
 } from '../lib/shopifySyncQueries';
-import { isListedInQueue, parseStatus, type SyncStatus } from '../lib/shopifySyncView';
+import { parseStatus, type SyncStatus } from '../lib/shopifySyncView';
 
 export type { AdminAction, AdminActionParams, AdminActionResult, RunResult } from '../lib/shopifySyncAdmin';
-export type { ActivityRow, AlertRow, LinkedItem, QueueRow, SnapshotBatch } from '../lib/shopifySyncQueries';
+export type { ActivityRow, AlertRow, LinkedItem, QueueRow, SnapshotBatch, StrandedRow } from '../lib/shopifySyncQueries';
 export type { SyncStatus } from '../lib/shopifySyncView';
 
 export const BUSY_MESSAGE = 'Another action is still running. Wait for it to finish.';
@@ -38,13 +41,14 @@ type Loaded = {
     status: SyncStatus | null;
     alerts: AlertRow[];
     outbox: QueueRow[];
+    stranded: StrandedRow[];
     log: ActivityRow[];
     snapshots: SnapshotBatch[];
     linkedItems: LinkedItem[];
     linkedItemsCapped: boolean;
 };
 
-const EMPTY: Loaded = { status: null, alerts: [], outbox: [], log: [], snapshots: [], linkedItems: [], linkedItemsCapped: false };
+const EMPTY: Loaded = { status: null, alerts: [], outbox: [], stranded: [], log: [], snapshots: [], linkedItems: [], linkedItemsCapped: false };
 
 async function loadStatus(): Promise<SyncStatus | null> {
     const { data, error } = await supabase.rpc('shopify_sync_status');
@@ -67,11 +71,18 @@ async function loadQueue(): Promise<QueueRow[]> {
     const { data, error } = await supabase
         .from('shopify_outbox')
         .select(QUEUE_COLUMNS)
-        .in('status', [...QUEUE_STATUSES_READ])
+        .in('status', [...QUEUE_STATUSES_SHOWN])
         .order('created_at', { ascending: false })
         .limit(QUEUE_LIMIT);
     if (error) throw new Error(error.message);
-    return ((data ?? []) as unknown as QueueRow[]).filter(isListedInQueue);
+    return (data ?? []) as unknown as QueueRow[];
+}
+
+/** Waiting changes the server itself will never send, with the reason (the same rule as the "stuck" count). */
+async function loadStranded(): Promise<StrandedRow[]> {
+    const { data, error } = await supabase.rpc('shopify_stranded_outbox', { p_limit: STRANDED_LIMIT });
+    if (error) throw new Error(error.message);
+    return mapStrandedRows(data as Parameters<typeof mapStrandedRows>[0]);
 }
 
 async function loadActivity(): Promise<ActivityRow[]> {
@@ -138,7 +149,7 @@ export function useShopifySync() {
     const refresh = useCallback(async () => {
         const mine = ++latestRefresh.current;
         // Each part is read on its own, so a failing table does not hide the rest.
-        const parts = await Promise.allSettled([loadStatus(), loadAlerts(), loadQueue(), loadActivity(), loadSnapshots(), loadLinkedItems()]);
+        const parts = await Promise.allSettled([loadStatus(), loadAlerts(), loadQueue(), loadStranded(), loadActivity(), loadSnapshots(), loadLinkedItems()]);
         // A newer refresh has started since this one did: its answer is the fresher one, so this one is dropped.
         if (!mounted.current || mine !== latestRefresh.current) return;
         const failed = parts.filter((p): p is PromiseRejectedResult => p.status === 'rejected');
@@ -146,10 +157,11 @@ export function useShopifySync() {
             status: parts[0].status === 'fulfilled' ? parts[0].value : prev.status,
             alerts: parts[1].status === 'fulfilled' ? parts[1].value : prev.alerts,
             outbox: parts[2].status === 'fulfilled' ? parts[2].value : prev.outbox,
-            log: parts[3].status === 'fulfilled' ? parts[3].value : prev.log,
-            snapshots: parts[4].status === 'fulfilled' ? parts[4].value : prev.snapshots,
-            linkedItems: parts[5].status === 'fulfilled' ? parts[5].value.rows : prev.linkedItems,
-            linkedItemsCapped: parts[5].status === 'fulfilled' ? parts[5].value.capped : prev.linkedItemsCapped,
+            stranded: parts[3].status === 'fulfilled' ? parts[3].value : prev.stranded,
+            log: parts[4].status === 'fulfilled' ? parts[4].value : prev.log,
+            snapshots: parts[5].status === 'fulfilled' ? parts[5].value : prev.snapshots,
+            linkedItems: parts[6].status === 'fulfilled' ? parts[6].value.rows : prev.linkedItems,
+            linkedItemsCapped: parts[6].status === 'fulfilled' ? parts[6].value.capped : prev.linkedItemsCapped,
         }));
         setError(failed.length === 0 ? null : `Some information could not be loaded: ${failed[0].reason instanceof Error ? failed[0].reason.message : 'unknown error'}`);
         setIsLoading(false);
@@ -187,6 +199,7 @@ export function useShopifySync() {
         status: loaded.status,
         alerts: loaded.alerts,
         outbox: loaded.outbox,
+        stranded: loaded.stranded,
         log: loaded.log,
         snapshots: loaded.snapshots,
         linkedItems: loaded.linkedItems,

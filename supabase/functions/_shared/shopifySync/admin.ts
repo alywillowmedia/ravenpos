@@ -531,9 +531,9 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
                 const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
                 return v && v.tracked && v.available !== null ? [{ item_id: row.id, available: v.available }] : [];
             });
-            const batch = await deps.db.rpc<string | null>('snapshot_shopify_sync', { p_levels: levels });
+            // The point is created already labelled: one step, so it can never be listed as a setup point.
+            const batch = await deps.db.rpc<string | null>('snapshot_shopify_sync', { p_levels: levels, p_note: 'pre-enable' });
             if (typeof batch !== 'string' || batch === '') throw new Error('snapshot_shopify_sync returned no batch id');
-            await deps.db.update('shopify_sync_snapshots', { batch_id: batch }, { note: 'pre-enable' });
             snapshotBatchId = batch;
         }
         for (const row of ready) {

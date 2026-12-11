@@ -801,8 +801,9 @@ describe('enable_items: budget, safety snapshot', () => {
         const order = ['shopify:createWebhook', 'shopify:listVariants', 'db:rpc:snapshot_shopify_sync', 'db:rpc:enable_shopify_item_sync'].map((e) => t.log.indexOf(e));
         expect(order.every((i) => i >= 0)).toBe(true);
         expect([...order].sort((a, b) => a - b)).toEqual(order);
-        expect(t.calls('snapshot_shopify_sync')[0].args).toEqual({ p_levels: [{ item_id: id(1), available: 9 }] });
-        expect(t.updates).toContainEqual({ table: 'shopify_sync_snapshots', match: { batch_id: 'snap-batch' }, values: { note: 'pre-enable' } });
+        // Created already labelled, in one step: nothing relabels the point afterwards.
+        expect(t.calls('snapshot_shopify_sync')[0].args).toEqual({ p_levels: [{ item_id: id(1), available: 9 }], p_note: 'pre-enable' });
+        expect(t.updates.filter((u) => u.table === 'shopify_sync_snapshots')).toEqual([]);
         expect(res.snapshotBatchId).toBe('snap-batch');
         expect(res.enabled).toEqual([id(1)]);
     });

@@ -255,12 +255,12 @@ describe('circuit breaker', () => {
         expect(t.callsTo('set_shopify_sync_paused')).toEqual([]);
     });
 
-    it('preview applies nothing, returns all rows, and calls no housekeeping, apply or pause', async () => {
+    it('preview applies nothing, returns all rows, and calls no apply or pause (housekeeping does run, see below)', async () => {
         const t = setup({ cands: many(26), cfg: { ...baseConfig, syncPaused: true } });
         const res = await run(t, 'preview');
         expect(res.corrections).toHaveLength(26);
         expect(res).toMatchObject({ applied: 0, breakerTripped: false });
-        for (const fn of ['shopify_outbox_housekeeping', 'apply_shopify_inventory_level', 'set_shopify_sync_paused']) {
+        for (const fn of ['apply_shopify_inventory_level', 'set_shopify_sync_paused']) {
             expect(t.callsTo(fn)).toEqual([]);
         }
         expect(t.shopify.assertScopes).not.toHaveBeenCalled();
@@ -763,5 +763,36 @@ describe('the last completed check is stamped', () => {
         const t = setup({ cands: many(1), rpc: (fn) => { if (fn === 'shopify_mark_reconcile_run') throw new Error('db'); } });
         const res = await run(t, 'scheduled');
         expect(res.applied).toBe(1);
+    });
+});
+
+describe('preview and confirm see the same state', () => {
+    it('preview runs the housekeeping before the candidates are read', async () => {
+        const t = setup({ cands: many(2), cfg: { ...baseConfig, syncPaused: true } });
+        await run(t, 'preview');
+        const order = t.events.filter((e) => ['rpc:shopify_outbox_housekeeping', 'shopify:listVariants', 'rpc:shopify_reconcile_candidates'].includes(e));
+        expect(order).toEqual(['rpc:shopify_outbox_housekeeping', 'shopify:listVariants', 'rpc:shopify_reconcile_candidates']);
+        expect(t.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+    });
+
+    it('a preview followed at once by a confirm matches when an abandoned sending row exists', async () => {
+        // The database requeues an abandoned `sending` row in the housekeeping, which changes the expected count of its item.
+        let requeued = false;
+        const t = setup({
+            cands: [],
+            cfg: { ...baseConfig, syncPaused: true },
+            rpc: (fn) => {
+                if (fn === 'shopify_outbox_housekeeping') {
+                    requeued = true;
+                    return null;
+                }
+                if (fn === 'shopify_reconcile_candidates') return [cand(1, { undelivered: requeued ? -2 : 0, expected: requeued ? 8 : 10, busy: !requeued })];
+            },
+            variants: [variant(1)],
+        });
+        const preview = await runReconcile(t.deps, 'preview');
+        const confirmed = await runReconcile(t.deps, 'confirmed', { previewHash: preview.previewHash! });
+        expect(confirmed.applied).toBe(1);
+        expect(t.callsTo('set_shopify_sync_paused')).toHaveLength(1);
     });
 });

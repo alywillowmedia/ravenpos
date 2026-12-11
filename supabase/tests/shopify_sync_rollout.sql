@@ -66,7 +66,7 @@ ALTER TABLE public.users ENABLE TRIGGER USER;
 -- ---------------------------------------------------------------------------
 -- Existence and privileges.
 -- ---------------------------------------------------------------------------
-SELECT has_function('public', 'snapshot_shopify_sync', ARRAY['jsonb'], 'snapshot exists');
+SELECT has_function('public', 'snapshot_shopify_sync', ARRAY['jsonb', 'text'], 'snapshot exists');
 SELECT has_function('public', 'link_shopify_items', ARRAY['uuid','jsonb'], 'link exists');
 SELECT has_function('public', 'enable_shopify_item_sync', ARRAY['uuid','integer','timestamp with time zone'], 'enable exists');
 SELECT has_function('public', 'restore_shopify_sync_snapshot', ARRAY['uuid','boolean'], 'restore exists');
@@ -77,9 +77,9 @@ SELECT has_function('public', 'shopify_recent_alert_exists', ARRAY['text'], 'ale
 SELECT has_function('public', 'resolve_shopify_outbox', ARRAY['uuid','text'], 'resolve exists');
 SELECT has_function('public', 'items_shopify_sync_fields_guard', ARRAY[]::text[], 'sync fields guard exists');
 
-SELECT is(has_function_privilege('anon', 'public.snapshot_shopify_sync(jsonb)', 'EXECUTE'), FALSE, 'anon cannot execute snapshot');
-SELECT is(has_function_privilege('authenticated', 'public.snapshot_shopify_sync(jsonb)', 'EXECUTE'), FALSE, 'authenticated cannot execute snapshot');
-SELECT is(has_function_privilege('service_role', 'public.snapshot_shopify_sync(jsonb)', 'EXECUTE'), TRUE, 'service_role can execute snapshot');
+SELECT is(has_function_privilege('anon', 'public.snapshot_shopify_sync(jsonb,text)', 'EXECUTE'), FALSE, 'anon cannot execute snapshot');
+SELECT is(has_function_privilege('authenticated', 'public.snapshot_shopify_sync(jsonb,text)', 'EXECUTE'), FALSE, 'authenticated cannot execute snapshot');
+SELECT is(has_function_privilege('service_role', 'public.snapshot_shopify_sync(jsonb,text)', 'EXECUTE'), TRUE, 'service_role can execute snapshot');
 SELECT is(has_function_privilege('anon', 'public.link_shopify_items(uuid,jsonb)', 'EXECUTE'), FALSE, 'anon cannot execute link');
 SELECT is(has_function_privilege('authenticated', 'public.link_shopify_items(uuid,jsonb)', 'EXECUTE'), FALSE, 'authenticated cannot execute link');
 SELECT is(has_function_privilege('service_role', 'public.link_shopify_items(uuid,jsonb)', 'EXECUTE'), TRUE, 'service_role can execute link');

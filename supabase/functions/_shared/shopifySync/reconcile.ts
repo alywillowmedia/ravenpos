@@ -214,8 +214,10 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
     // (2) Same scope check as the worker.
     if (!preview && !(await checkScopesOrPause(deps, alert))) return { ...result, stopped: 'scope' };
 
-    // (3) Bookkeeping, so a dead worker's in-flight row does not defer every apply.
-    if (!preview) await deps.db.rpc('shopify_outbox_housekeeping');
+    // (3) Bookkeeping, so a dead worker's in-flight row does not defer every apply. It runs in a preview too, so a
+    // preview and the confirmation right after it read the same state (it only does what every worker claim does
+    // anyway: requeue rows abandoned mid-send, and expire rows past the 12 hour retry window).
+    await deps.db.rpc('shopify_outbox_housekeeping');
 
     // (4) Read Shopify. Any failure here propagates: nothing is applied, nothing alerted, pause untouched.
     const variants = await deps.shopify.listVariants(config.locationId);

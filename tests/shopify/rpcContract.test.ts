@@ -63,12 +63,13 @@ function parseFunctions(files: { name: string; sql: string }[]): Map<string, Par
 }
 
 /** Returns a list of problems found in `source` (empty when every .rpc call matches the SQL). */
-function checkRpcCalls(source: string, fns: Map<string, Param[]>, label: string): string[] {
+function checkRpcCalls(source: string, fns: Map<string, Param[]>, label: string, only: RegExp = /./): string[] {
     const problems: string[] = [];
     const re = /\.rpc\s*(?:<[^()]*?>)?\s*\(\s*(['"`])(\w+)\1\s*([,)])/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(source))) {
         const name = m[2];
+        if (!only.test(name)) continue;
         const where = `${label}: rpc('${name}')`;
         const params = fns.get(name);
         if (!params) {
@@ -156,6 +157,33 @@ describe('rpc contract', () => {
         expect(checkRpcCalls(`db.rpc('claim_shopify_outbox', args)`, fns, 's')[0]).toMatch(/inline/);
         expect(checkRpcCalls(`db.rpc<string>('claim_shopify_outbox', { p_limit: 1 })`, fns, 's')).toEqual([]);
         expect(checkRpcCalls(`db.rpc('shopify_outbox_housekeeping')`, fns, 's')).toEqual([]);
+    });
+});
+
+// The admin page's own database calls (src/hooks and friends) are held to the same signatures.
+const SRC = join(ROOT, 'src');
+const clientFiles = (function walk(dir: string): string[] {
+    return readdirSync(dir).flatMap((n) => {
+        const p = join(dir, n);
+        return statSync(p).isDirectory() ? walk(p) : /\.tsx?$/.test(p) ? [p] : [];
+    });
+})(SRC).filter((f) => /\.rpc\s*(?:<[^()]*?>)?\s*\(\s*['"`]\w*shopify\w*['"`]/.test(readFileSync(f, 'utf8')));
+
+describe('rpc contract: calls from the page', () => {
+    it('finds the page calls to the Shopify functions', () => {
+        const names = new Set<string>();
+        for (const f of clientFiles) for (const m of readFileSync(f, 'utf8').matchAll(/\.rpc\s*(?:<[^()]*?>)?\s*\(\s*'(\w*shopify\w*)'/g)) names.add(m[1]);
+        expect([...names].sort()).toEqual(expect.arrayContaining(['shopify_snapshot_batches', 'shopify_stranded_outbox', 'shopify_sync_status']));
+    });
+
+    it('every Shopify .rpc call in src/ matches a migration function signature', () => {
+        const problems = clientFiles.flatMap((f) => checkRpcCalls(readFileSync(f, 'utf8'), fns, relative(ROOT, f), /shopify/));
+        expect(problems).toEqual([]);
+    });
+
+    it('self-check: a wrong page call is reported', () => {
+        expect(checkRpcCalls(`supabase.rpc('shopify_stranded_outbox', { p_max: 5 })`, fns, 's', /shopify/).join('\n')).toMatch(/unknown argument p_max/);
+        expect(checkRpcCalls(`supabase.rpc('shopify_sync_status')`, fns, 's', /shopify/)).toEqual([]);
     });
 });
 

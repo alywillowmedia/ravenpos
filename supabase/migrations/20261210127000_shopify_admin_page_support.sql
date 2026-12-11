@@ -133,7 +133,8 @@ GRANT EXECUTE ON FUNCTION public.resolve_shopify_outbox(uuid, text) TO service_r
 -- ---------------------------------------------------------------------------
 -- 4. Recovery points, one row per batch, newest first. `kind` comes from the note the writers leave:
 --    snapshot_shopify_sync leaves it empty (a setup point); enable_items sets 'pre-enable';
---    restore_shopify_sync_snapshot sets 'pre-restore of <batch>'. The newest setup point is always included.
+--    restore_shopify_sync_snapshot sets 'pre-restore of <batch>'. Setup rule: a point is a setup point ONLY when its
+--    note is NULL or empty; any labelled point is never a setup point. The newest setup point is always included.
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.shopify_snapshot_batches(p_limit integer DEFAULT 50)
 RETURNS TABLE (batch_id uuid, created_at timestamptz, kind text, note text, item_count integer)
@@ -212,3 +213,112 @@ ON public.sync_log
 FOR SELECT
 TO authenticated
 USING (public.is_admin());
+
+-- ---------------------------------------------------------------------------
+-- 6. snapshot_shopify_sync gets an optional note, so a labelled recovery point is created already labelled
+--    (enable_items used to create it and label it in a second step). Latest definition (20261210123000)
+--    verbatim, plus the p_note parameter written into the inserted rows. The one-argument signature is
+--    dropped so no overload stays; callers that pass only p_levels (restore_shopify_sync_snapshot) get NULL.
+--    A NULL or empty note is what makes a point a setup point (see shopify_snapshot_batches).
+-- ---------------------------------------------------------------------------
+DROP FUNCTION IF EXISTS public.snapshot_shopify_sync(jsonb);
+
+CREATE OR REPLACE FUNCTION public.snapshot_shopify_sync(p_levels jsonb, p_note text DEFAULT NULL)
+RETURNS uuid
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_consignor uuid;
+  v_batch uuid := gen_random_uuid();
+BEGIN
+  SELECT consignor_id INTO v_consignor FROM public.shopify_config WHERE is_active LIMIT 1;
+  IF v_consignor IS NULL THEN
+    RAISE EXCEPTION 'No active Shopify configuration';
+  END IF;
+
+  INSERT INTO public.shopify_sync_snapshots (batch_id, item_id, item_row, shopify_available, outbox_state, note)
+  SELECT v_batch, i.id, to_jsonb(i), l.available,
+         COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+                    'id', o.id,
+                    'status', CASE WHEN o.status = 'sending' THEN 'pending' ELSE o.status END)
+                  ORDER BY o.created_at, o.id)
+           FROM public.shopify_outbox o
+           WHERE o.item_id = i.id
+             AND o.status IN ('pending', 'sending', 'failed', 'needs_review')
+         ), '[]'::jsonb),
+         p_note
+  FROM public.items i
+  LEFT JOIN (
+    SELECT DISTINCT ON ((e->>'item_id')::uuid)
+           (e->>'item_id')::uuid AS item_id,
+           (e->>'available')::integer AS available
+    FROM jsonb_array_elements(COALESCE(p_levels, '[]'::jsonb)) AS e
+  ) l ON l.item_id = i.id
+  WHERE i.consignor_id = v_consignor;
+
+  RETURN v_batch;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.snapshot_shopify_sync(jsonb, text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.snapshot_shopify_sync(jsonb, text) TO service_role;
+
+-- ---------------------------------------------------------------------------
+-- 7. Waiting changes the server itself will never send. Uses the same rule as the status count and the worker
+--    (public.shopify_outbox_row_eligible), so the list and the number always agree. `cause` says why, checked in this
+--    order: item_gone (no item row), not_configured (no active configuration), other_vendor (item belongs to
+--    another consignor), sync_off (item has sync off), linked_elsewhere (item is linked to a different Shopify item).
+-- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.shopify_stranded_outbox(p_limit integer DEFAULT 200)
+RETURNS TABLE (
+  id uuid,
+  item_id uuid,
+  sku text,
+  name text,
+  delta integer,
+  created_at timestamptz,
+  reason text,
+  is_reversal boolean,
+  shopify_inventory_item_id text,
+  cause text
+)
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_limit integer := LEAST(GREATEST(COALESCE(p_limit, 200), 1), 500);
+  v_consignor uuid;
+BEGIN
+  IF NOT (public.is_admin() OR COALESCE(auth.role(), '') = 'service_role') THEN
+    RAISE EXCEPTION 'Only an admin can list stranded changes';
+  END IF;
+
+  SELECT c.consignor_id INTO v_consignor FROM public.shopify_config c WHERE c.is_active LIMIT 1;
+
+  RETURN QUERY
+  SELECT o.id, o.item_id, it.sku::text, it.name::text, o.delta, o.created_at, o.reason,
+         COALESCE(o.reason = 'reversal', false) AS is_reversal,
+         o.shopify_inventory_item_id,
+         CASE
+           WHEN it.id IS NULL THEN 'item_gone'
+           WHEN v_consignor IS NULL THEN 'not_configured'
+           WHEN it.consignor_id IS DISTINCT FROM v_consignor THEN 'other_vendor'
+           WHEN it.sync_enabled IS NOT TRUE THEN 'sync_off'
+           ELSE 'linked_elsewhere'
+         END AS cause
+  FROM public.shopify_outbox o
+  LEFT JOIN public.items it ON it.id = o.item_id
+  WHERE o.status = 'pending'
+    AND NOT public.shopify_outbox_row_eligible(o.item_id, o.shopify_inventory_item_id, o.reason)
+  ORDER BY o.created_at DESC, o.id
+  LIMIT v_limit;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.shopify_stranded_outbox(integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.shopify_stranded_outbox(integer) TO authenticated, service_role;

@@ -111,6 +111,44 @@ describe('response types come from the server', () => {
     });
 });
 
+describe('discarding is reachable only from rows the server listed', () => {
+    const queue = sources.find((f) => f.rel === 'components/integrations/shopify/QueueSection.tsx')!.text;
+
+    it('void_outbox is run from the Queue section only', () => {
+        const files = sources.filter((f) => /\brun\(\s*'void_outbox'/.test(f.text)).map((f) => f.rel);
+        expect(files).toEqual(['components/integrations/shopify/QueueSection.tsx']);
+    });
+
+    it('the Queue section lists only failed / needs-review rows and the server stranded list', () => {
+        expect(queue).toMatch(/sync\.outbox/);
+        expect(queue).toMatch(/sync\.stranded/);
+        expect(queue).not.toMatch(/sync\.(?!outbox|stranded|status|run|busy)\w*[Pp]ending/);
+        const hook = sources.find((f) => f.rel === 'hooks/useShopifySync.ts')!.text;
+        expect(hook).toMatch(/QUEUE_STATUSES_SHOWN/);
+        expect(hook).not.toMatch(/'pending'/);
+        expect(hook).toMatch(/rpc\('shopify_stranded_outbox'/);
+    });
+
+    it('the page does not work out strandedness itself', () => {
+        const view = sources.find((f) => f.rel === 'lib/shopifySyncView.ts')!.text;
+        expect(view).not.toMatch(/function isStranded|function isListedInQueue/);
+    });
+});
+
+describe('restore dialog', () => {
+    it('says that previously discarded changes come back, whichever way the discard box is ticked', () => {
+        const undo = sources.find((f) => f.rel === 'components/integrations/shopify/UndoSection.tsx')!.text;
+        const sentence = 'will be brought back and sent to Shopify when sync resumes';
+        const lines = undo.split('\n');
+        const at = lines.findIndex((l) => l.includes(sentence));
+        expect(at).toBeGreaterThan(0);
+        // a plain list entry of its own, not a branch of the `voidPending ? ... : ...` choice
+        expect(lines[at].trim().startsWith("'")).toBe(true);
+        expect(lines[at - 1].trim()).not.toMatch(/\?$|:$/);
+        expect(undo).toMatch(/made since the recovery point\) will be discarded/);
+    });
+});
+
 describe('the page stays away from tables, Shopify and secrets', () => {
     const pageFiles = sources.filter((s) => /^(pages\/ShopifySetup|components\/integrations|hooks\/useShopifySync)/.test(s.rel));
 

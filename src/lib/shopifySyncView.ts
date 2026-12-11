@@ -280,7 +280,7 @@ export function logDirectionText(direction: string): string {
 // Queue buttons
 // ---------------------------------------------------------------------------
 
-export type QueueRowState = { status: string; had_unknown_outcome?: boolean | null };
+export type QueueRowState = { status: string; had_unknown_outcome?: boolean | null; /** True only for a waiting change the server listed as stranded. */ stranded?: boolean };
 export type QueueButtons = {
     retry: { enabled: boolean; reason: string };
     resolve: { enabled: boolean; reason: string };
@@ -303,33 +303,35 @@ export function queueButtons(row: QueueRowState): QueueButtons {
                 : { enabled: true, reason: '' }
             : { enabled: false, reason: 'Only a failed change can be tried again.' },
         resolve: check ? { enabled: true, reason: '' } : { enabled: false, reason: 'Only a change that needs review can be marked.' },
+        // A waiting change can be discarded only when the server listed it as stranded; a healthy one never can.
         discard:
-            failed || row.status === 'needs_review' || row.status === 'pending'
+            failed || row.status === 'needs_review' || (row.status === 'pending' && row.stranded === true)
                 ? { enabled: true, reason: '' }
-                : { enabled: false, reason: 'Only a change that has not been delivered can be discarded.' },
+                : { enabled: false, reason: 'Only a change that needs attention can be discarded.' },
     };
 }
 
-export type QueueListRow = {
-    status: string;
-    reason?: string | null;
-    shopify_inventory_item_id?: string | null;
-    items?: { sync_enabled?: boolean | null; shopify_inventory_item_id?: string | null } | null;
-};
-
-/**
- * A waiting change that can never be sent: its item no longer has sync on or is linked to something else (the same rule
- * the server uses to count stranded changes; a reversal goes out by the id stored on it, whatever the item says now).
- */
-export function isStranded(row: QueueListRow): boolean {
-    if (row.status !== 'pending' || row.reason === 'reversal') return false;
-    const item = row.items;
-    return !(item && item.sync_enabled === true && item.shopify_inventory_item_id === row.shopify_inventory_item_id);
+/** Why the server will never send a waiting change, in words (the server's `cause`). */
+export function strandedCauseText(cause: string): string {
+    switch (cause) {
+        case 'item_gone':
+            return 'The item no longer exists, so this change will never be sent.';
+        case 'sync_off':
+            return 'The item has sync turned off, so this change will never be sent.';
+        case 'linked_elsewhere':
+            return 'The item is now linked to a different Shopify item than this change was made for, so it will never be sent.';
+        case 'other_vendor':
+            return 'The item belongs to another vendor, so this change will never be sent.';
+        case 'not_configured':
+            return 'Shopify is not connected, so this change will never be sent.';
+        default:
+            return 'This change will never be sent.';
+    }
 }
 
-/** Which rows the queue lists: failed, needing review, or stranded. */
-export function isListedInQueue(row: QueueListRow): boolean {
-    return row.status === 'failed' || row.status === 'needs_review' || isStranded(row);
+/** A notice when a list was cut at its limit (the list is full, so there may be more); null otherwise. */
+export function listCapNotice(count: number, limit: number, what: string): string | null {
+    return count >= limit ? `Only the newest ${limit} ${what} are shown. Resolve some to see the rest.` : null;
 }
 
 export function formatChange(amount: number): string {

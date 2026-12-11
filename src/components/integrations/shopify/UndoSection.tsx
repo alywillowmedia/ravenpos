@@ -229,8 +229,10 @@ function RestorePart({ sync }: { sync: ShopifySync }) {
                     chosen ? `Items go back to the recovery point saved ${formatWhen(chosen.createdAt)} (${chosen.items} items).` : 'No recovery point chosen.',
                     chosen ? `Recovery point: ${chosen.batchId}` : '',
                     voidPending
-                        ? 'Changes that have not reached Shopify yet (made since the recovery point) will be discarded. Changes discarded after the recovery point that the point lists will be brought back and sent to Shopify when sync resumes.'
+                        ? 'Changes that have not reached Shopify yet (made since the recovery point) will be discarded.'
                         : 'Changes that have not reached Shopify yet will be kept.',
+                    // True whichever way the box is ticked: a restore always brings back what was discarded after the point.
+                    'Changes that were discarded after the recovery point, and that the point lists, will be brought back and sent to Shopify when sync resumes.',
                     'Sync stays paused afterwards. A new recovery point of today’s state is saved first, so you can undo the restore.',
                 ].filter((l) => l !== '')}
                 confirmLabel="Restore"

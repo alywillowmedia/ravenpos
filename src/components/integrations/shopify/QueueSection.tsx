@@ -2,14 +2,32 @@ import { useState } from 'react';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
-import type { QueueRow, ShopifySync } from '../../../hooks/useShopifySync';
+import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { buildResolveParams, buildRetryParams, buildVoidParams, type OutboxResolution } from '../../../lib/shopifySyncAdmin';
-import { formatChange, formatWhen, isStranded, needsShopifyCheck, outboxReference, queueButtons, shopifyProductUrl } from '../../../lib/shopifySyncView';
+import { formatChange, formatWhen, listCapNotice, needsShopifyCheck, outboxReference, queueButtons, shopifyProductUrl, strandedCauseText } from '../../../lib/shopifySyncView';
+import { QUEUE_LIMIT, STRANDED_LIMIT } from '../../../lib/shopifySyncQueries';
 import { plainServerText } from '../../../lib/shopifySyncText';
-import { ActionError, ConfirmDialog, Section } from './shared';
+import { ActionError, ConfirmDialog, Notice, Section } from './shared';
 import { itemLabel, useSectionAction } from './sectionHelpers';
 
-type Asking = { kind: 'resolve'; row: QueueRow; resolution: OutboxResolution } | { kind: 'discard'; row: QueueRow } | null;
+/**
+ * One line of the list. Every entry comes from one of two server-side lists: failed / needs-review rows (read by status),
+ * and stranded waiting rows (the database function that uses the same rule as the "stuck" count). A healthy waiting
+ * change is in neither, so it can never be shown here and can never be discarded from this page.
+ */
+type Entry = {
+    id: string;
+    status: 'failed' | 'needs_review' | 'pending';
+    had_unknown_outcome: boolean;
+    last_error: string | null;
+    delta: number;
+    createdAt: string;
+    item: { sku: string | null; name: string | null } | null;
+    productId: string | null;
+    cause: string | null;
+};
+
+type Asking = { kind: 'resolve'; row: Entry; resolution: OutboxResolution } | { kind: 'discard'; row: Entry } | null;
 
 type Counts = NonNullable<ShopifySync['status']>['outbox'];
 const COUNT_LABELS: [keyof Counts, string][] = [
@@ -21,7 +39,7 @@ const COUNT_LABELS: [keyof Counts, string][] = [
     ['voided', 'Discarded'],
 ];
 
-function badgeFor(row: QueueRow): { label: string; variant: 'danger' | 'warning' | 'secondary' } {
+function badgeFor(row: Entry): { label: string; variant: 'danger' | 'warning' | 'secondary' } {
     if (row.status === 'needs_review') return { label: 'Needs review', variant: 'warning' };
     if (row.status === 'failed') return row.had_unknown_outcome ? { label: 'Failed, may have gone through', variant: 'warning' } : { label: 'Failed', variant: 'danger' };
     return { label: 'Stuck', variant: 'secondary' };
@@ -35,7 +53,37 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
     const [actingId, setActingId] = useState<string | null>(null);
     const counts = sync.status?.outbox;
     const store = sync.status?.config?.store_name ?? null;
-    const rows = sync.outbox;
+    const rows: Entry[] = [
+        ...sync.stranded.map(
+            (r): Entry => ({
+                id: r.id,
+                status: 'pending',
+                had_unknown_outcome: false,
+                last_error: null,
+                delta: r.delta,
+                createdAt: r.createdAt,
+                item: r.itemId ? { sku: r.sku, name: r.name } : null,
+                productId: null,
+                cause: r.cause,
+            }),
+        ),
+        ...sync.outbox.map(
+            (r): Entry => ({
+                id: r.id,
+                status: r.status === 'needs_review' ? 'needs_review' : 'failed',
+                had_unknown_outcome: r.had_unknown_outcome === true,
+                last_error: r.last_error,
+                delta: r.delta,
+                createdAt: r.created_at,
+                item: r.items,
+                productId: r.items?.shopify_product_id ?? null,
+                cause: null,
+            }),
+        ),
+    ];
+    const caps = [listCapNotice(sync.outbox.length, QUEUE_LIMIT, 'failed or needs-review changes'), listCapNotice(sync.stranded.length, STRANDED_LIMIT, 'stuck changes')].filter(
+        (n): n is string => n !== null,
+    );
 
     const close = () => {
         setAsking(null);
@@ -43,7 +91,7 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
         act.setError(null);
     };
 
-    const retry = (row: QueueRow) => {
+    const retry = (row: Entry) => {
         setActingId(row.id);
         void act.run('retry_outbox', () => buildRetryParams(row.id)).finally(() => setActingId(null));
     };
@@ -63,10 +111,10 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
     const dialogLines = (): string[] => {
         if (!asking) return [];
         const { row } = asking;
-        const base = [`Change: ${formatChange(row.delta)} for ${itemLabel(row.items)}`, `Reference: ${outboxReference(row.id)}`];
+        const base = [`Change: ${formatChange(row.delta)} for ${itemLabel(row.item)}`, `Reference: ${outboxReference(row.id)}`];
         if (asking.kind === 'discard') {
-            if (isStranded(row)) {
-                return [...base, 'This change can no longer be sent because the item does not have sync on. Discarding removes it from the list. The RavenPOS count is not changed.'];
+            if (row.cause) {
+                return [...base, strandedCauseText(row.cause), 'Discarding removes it from the list. The RavenPOS count is not changed.'];
             }
             return [
                 ...base,
@@ -92,28 +140,33 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
                     ))}
                 </dl>
             )}
+            {caps.map((n) => (
+                <Notice key={n} tone="warning">
+                    {n}
+                </Notice>
+            ))}
             {rows.length === 0 ? (
                 <p className="mt-4 text-sm text-[var(--color-muted)]">Nothing needs your attention.</p>
             ) : (
                 <ul className="mt-4 space-y-3">
                     {rows.map((row) => {
-                        const buttons = queueButtons(row);
+                        const buttons = queueButtons({ status: row.status, had_unknown_outcome: row.had_unknown_outcome, stranded: row.cause !== null });
                         const check = needsShopifyCheck(row);
-                        const stranded = isStranded(row);
+                        const stranded = row.cause !== null;
                         const badge = badgeFor(row);
-                        const url = shopifyProductUrl(store, row.items?.shopify_product_id);
+                        const url = shopifyProductUrl(store, row.productId);
                         const mine = actingId === row.id;
                         return (
                             <li key={row.id} className="rounded-xl border border-[var(--color-border)] p-4">
                                 <div className="flex flex-wrap items-center gap-2">
                                     <Badge variant={badge.variant}>{badge.label}</Badge>
-                                    <span className="text-sm font-medium text-[var(--color-foreground)]">{itemLabel(row.items)}</span>
+                                    <span className="text-sm font-medium text-[var(--color-foreground)]">{itemLabel(row.item)}</span>
                                 </div>
                                 <p className="mt-1 text-sm text-[var(--color-foreground)]">
-                                    Change {formatChange(row.delta)}, made {formatWhen(row.created_at)}
+                                    Change {formatChange(row.delta)}, made {formatWhen(row.createdAt)}
                                 </p>
                                 {stranded && (
-                                    <p className="mt-1 text-sm text-[var(--color-muted)]">This item no longer has sync on, so this change will never be sent. You can discard it.</p>
+                                    <p className="mt-1 text-sm text-[var(--color-muted)]">{strandedCauseText(row.cause ?? '')} You can discard it.</p>
                                 )}
                                 {row.last_error && <p className="mt-1 break-words text-sm text-[var(--color-muted)]">{plainServerText(row.last_error)}</p>}
                                 <div className="mt-2 text-sm text-[var(--color-muted)]">
