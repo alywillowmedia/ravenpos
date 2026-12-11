@@ -131,7 +131,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS items_shopify_inventory_item_id_key
 -- New tables.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.shopify_outbox (
-  id uuid PRIMARY KEY DEFAULT uuid_generate_v4(),
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   item_id uuid REFERENCES public.items(id) ON DELETE SET NULL,
   shopify_inventory_item_id text NOT NULL,
   delta integer NOT NULL CHECK (delta <> 0),
@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS public.shopify_webhook_events (
 );
 
 CREATE TABLE IF NOT EXISTS public.shopify_sync_snapshots (
-  id uuid PRIMARY KEY DEFAULT uuid_generate_v4(),
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   batch_id uuid NOT NULL,
   item_id uuid NOT NULL,
   item_row jsonb NOT NULL,
@@ -180,7 +180,7 @@ CREATE INDEX IF NOT EXISTS shopify_sync_snapshots_batch_id_idx
   ON public.shopify_sync_snapshots (batch_id);
 
 CREATE TABLE IF NOT EXISTS public.shopify_sync_alerts (
-  id uuid PRIMARY KEY DEFAULT uuid_generate_v4(),
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   kind text NOT NULL
     CHECK (kind IN ('sync_paused', 'outbox_failed', 'outbox_needs_review',
                     'webhook_recreated', 'scope_check_failed', 'variant_missing')),

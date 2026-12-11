@@ -319,7 +319,11 @@ test_shopify() {
     "${ROOT_DIR}"/supabase/migrations/20261210*.sql; do
     [[ -f "$migration_file" ]] || continue
     printf 'Applying %s\n' "${migration_file#${ROOT_DIR}/}"
-    psql "$LOCAL_DB_URL" --quiet --set ON_ERROR_STOP=1 --file "$migration_file"
+    # `supabase db push` on the hosted project connects without "extensions" on the
+    # search path, so apply with the same path here: an unqualified extension function
+    # (uuid_generate_v4, digest, ...) must fail locally, not in production.
+    PGOPTIONS='-c search_path="$user",public' \
+      psql "$LOCAL_DB_URL" --quiet --set ON_ERROR_STOP=1 --file "$migration_file"
   done
 
   for test_file in "${ROOT_DIR}"/supabase/tests/shopify_sync_*.sql; do

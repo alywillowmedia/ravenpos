@@ -1,0 +1,23 @@
+# RavenPOS Inventory Sync: the Shopify app the Alywillow inventory sync signs in with.
+# It lives in the Alywillow Shopify organisation. No UI, no extensions.
+# The four scopes below are exactly what the sync code requires (docs/SHOPIFY_SYNC.md);
+# the code pauses itself if the app ever has more or fewer.
+#
+# To change anything here: edit, then from this folder run `shopify app deploy`.
+# The client secret is not in this file. It is in the app's settings in the Dev Dashboard.
+
+client_id = "cda7a731ee5389629657251cb40aba35"
+name = "RavenPOS Inventory Sync"
+application_url = "https://shopify.dev/apps/default-app-home"
+embedded = false
+
+[build]
+
+[webhooks]
+api_version = "2026-10"
+
+[access_scopes]
+scopes = "read_products,read_inventory,write_inventory,read_locations"
+
+[auth]
+redirect_urls = [ "https://shopify.dev/apps/default-app-home/api/auth" ]

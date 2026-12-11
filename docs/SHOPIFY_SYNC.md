@@ -485,9 +485,11 @@ Sign in as an admin and open "Shopify setup" in the sidebar. The "Status" sectio
 
 Alywillow, not Ravenlia, must own the Shopify app. The sync uses a login method that only works when the app and the store belong to the same Shopify organisation, and Shopify no longer lets store admins create the old kind of custom app (per the design notes; check against what Shopify shows you).
 
+**Done on 2026-12-11 (steps 1 and 2, and the development store):** the app **RavenPOS Inventory Sync** exists in the Alywillow organisation, its released version has exactly the four scopes, and it is installed on the development store **alywillow-cart** only. Its settings file is `shopify/ravenpos-inventory-sync/shopify.app.toml`. It is **not** installed on the real store **alywillow**; do step 3 for the real store only after the dry run.
+
 1. In **Alywillow's** Shopify Dev Dashboard, create a new app.
 2. Give it exactly these four Admin API access scopes, and no others: `read_products`, `read_inventory`, `write_inventory`, `read_locations`.
-3. Release that version of the app and install it on Alywillow's store.
+3. Release that version of the app and install it on Alywillow's store (Dev Dashboard, the app's page, Install, choose the store).
 4. Hand over the **client id** and **client secret** from the app's settings. Send them privately; they never go in this document.
 
 What those scopes **cannot** do: they cannot create, edit or delete products, variants, prices, images or collections (that needs a product-write permission, which is not granted). What the scopes alone **do not** stop: `write_inventory` also allows setting a count to a total, switching stock off at a location and editing an inventory item's fields (tracking, cost). Only RavenPOS's own fixed list of operations (`client.ts` and its test `tests/shopify/allowList.test.ts`) keeps the sync from doing those. Together they are hard limit 1.
@@ -962,9 +964,20 @@ This section is here to protect you. Read it.
 - **E-mail delivery was never run.** Nor were the stall alert, the run-failure e-mails and the admin-page warning line, except in Vitest and pgTAP tests.
 - **No end-to-end run against a real Shopify store has happened.** Not Alywillow's, not a development store. That is why section 3 comes first.
 
+### Checked against the development store on 2026-12-11
+
+The sync's own requests (the exact text in `client.ts`) were sent by hand, through the Shopify command line, to the development store **alywillow-cart** on API version 2026-10. RavenPOS itself was not involved, so this proves Shopify's side of each request and nothing about the functions, the queue or the page.
+
+- The app's login works for a store in the Alywillow organisation, and the permission check returns exactly the four scopes.
+- Locations, the product list (79 variants, one page, no cost error), one item's count, and the notification list all answer with the field names the code reads.
+- The adjust: a change of +1 sent twice with the same key moved the count once (10 to 11, still 11 after the repeat). A change of -1 with a new key put it back to 10.
+- **A real fault was found and fixed.** The request that sets up the notification declared its address as the wrong type, and Shopify refused it. With the fix Shopify accepts the request's shape. Setting up a notification with a real address has still not been seen, because the test used an address that does not exist.
+
+Still unproven after this: everything listed under Never run for real above, the notification being created and delivered, more than one page of products, and how often Shopify allows a new login.
+
 ### Pilot checklist: Shopify's replies to confirm
 
-The code was written against the documented 2026-10 Shopify GraphQL schema (`client.ts`) and was never run against Shopify. Each of these must be seen working in the dry run and again in the real pilot. They are ordered by risk, riskiest first:
+The code was written against the documented 2026-10 Shopify GraphQL schema (`client.ts`). Each of these must be seen working in the dry run and again in the real pilot. They are ordered by risk, riskiest first:
 
 1. [ ] **The token.** The client-credentials login works ("Look up locations" succeeds). Then watch the worker logs during a busy hour: every worker run asks Shopify for a new token, plus one per kick, and a sale of N different synced items kicks the worker N times. Confirm that a new token does not stop the previous one working mid-run, and that Shopify does not refuse token requests for coming too often.
 2. [ ] **The product list (Variants).** Stage 2 lists every variant with the right `barcode`, `tracked` and count at the chosen location, the count of variants matches what Shopify's admin shows (so every page of results was read), and Shopify does not answer with a cost or throttling error for the whole catalogue.

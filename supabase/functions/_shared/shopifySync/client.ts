@@ -102,7 +102,7 @@ const DOCUMENTS: Readonly<Record<AllowedOperation, string>> = {
   }
 }`,
 
-    WebhookCreate: `mutation WebhookCreate($uri: URL!) {
+    WebhookCreate: `mutation WebhookCreate($uri: String!) {
   webhookSubscriptionCreate(topic: INVENTORY_LEVELS_UPDATE, webhookSubscription: { uri: $uri, format: JSON }) {
     webhookSubscription { id }
     userErrors { field message }

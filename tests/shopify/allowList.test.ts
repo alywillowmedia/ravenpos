@@ -86,6 +86,14 @@ describe('Shopify allow-list (static scan of supabase/functions)', () => {
         expect(names).toEqual(['InventoryAdjust', 'WebhookCreate']);
     });
 
+    // Checked against a real store on API 2026-10: WebhookSubscriptionInput.uri is a String.
+    // Declaring the variable as URL! is refused with "Type mismatch on variable $uri".
+    it('WebhookCreate declares its address variable as String!', () => {
+        const client = files.find((f) => f.rel === CLIENT_REL)!;
+        expect(client.text).toContain('mutation WebhookCreate($uri: String!)');
+        expect(client.text).not.toContain('$uri: URL!');
+    });
+
     it('nothing can delete a webhook subscription (no code path ever did)', () => {
         expect(filesContaining('webhookSubscriptionDelete')).toEqual([]);
         expect(filesContaining('WebhookDelete')).toEqual([]);
