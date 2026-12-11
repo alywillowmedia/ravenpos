@@ -122,7 +122,7 @@ const EXTENSION_NAMES = new Set(['cron.job', 'cron.job_run_details', 'net._http_
 const RETIRED_SECRETS = ['SHOPIFY_STORE_NAME', 'SHOPIFY_LOCATION_ID', 'SHOPIFY_API_VERSION', 'SHOPIFY_WEBHOOK_SECRET'];
 // Secrets the release step tells the owner to set: each must be read by a function.
 const RELEASE_SECRETS = ['SHOPIFY_CLIENT_ID', 'SHOPIFY_CLIENT_SECRET', 'SHOPIFY_SYNC_CRON_SECRET', 'SHOPIFY_SYNC_ALERT_EMAIL', 'RESEND_API_KEY'];
-const CLI_COMMANDS = new Set(['db push', 'functions deploy', 'functions list', 'secrets set', 'secrets list', 'projects list']);
+const CLI_COMMANDS = new Set(['db push', 'migration list', 'functions deploy', 'functions list', 'secrets set', 'secrets list', 'projects list']);
 
 function walk(dir: string, accept: (name: string) => boolean): string[] {
     const out: string[] = [];

@@ -593,7 +593,20 @@ SELECT throws_ok($$SELECT public.shopify_assert_no_duplicate_links()$$, 'P0001',
 -- (sync_enabled and the three ids are covered above). Layers, in firing order:
 --   items_shopify_link_guard (sync_enabled / ids), items_shopify_sync_fields_guard (client
 --   roles: the first two columns), items_shopify_sync_other_vendor_guard (every role).
--- Employees have no UPDATE policy on items, so an employee UPDATE touches no row (RLS).
+-- Employee sessions: this local copy has no employee UPDATE policy on items (an employee UPDATE touches no
+-- row), but supabase/migrations/20260827120000_employee_inventory_access.sql creates one. Every employee
+-- assertion therefore accepts exactly two outcomes: no row updated, or the guard's own error; and a second
+-- variant below creates that policy inside the transaction and asserts the guards refuse the write.
+CREATE FUNCTION public.shoptest_try(p_sql text) RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE n bigint;
+BEGIN
+  EXECUTE p_sql;
+  GET DIAGNOSTICS n = ROW_COUNT;
+  RETURN 'ok:' || n;
+EXCEPTION WHEN OTHERS THEN
+  RETURN 'err:' || SQLSTATE || ':' || SQLERRM;
+END $f$;
+GRANT EXECUTE ON FUNCTION public.shoptest_try(text) TO PUBLIC;
 -- Fixtures with legacy non-null values are made with the USER triggers disabled for one
 -- statement (ALTER TABLE ... DISABLE TRIGGER USER inside the transaction, re-enabled at once).
 -- ---------------------------------------------------------------------------
@@ -699,17 +712,17 @@ SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000003', TRUE);
 
-SELECT lives_ok(format($$UPDATE public.items SET shopify_available = 5 WHERE id = %L$$, :'ov_item'),
-  'other-vendor shopify_available: an employee session UPDATE is stopped by RLS (no row is updated, no error)');
+SELECT ok(public.shoptest_try(format($$UPDATE public.items SET shopify_available = 5 WHERE id = %L$$, :'ov_item')) IN ('ok:0', 'err:P0001:Shopify sync fields can only be changed by the sync'),
+  'other-vendor shopify_available: an employee session UPDATE updates no row (RLS) or is refused by the guard');
 
-SELECT lives_ok(format($$UPDATE public.items SET shopify_level_updated_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item'),
-  'other-vendor shopify_level_updated_at: an employee session UPDATE is stopped by RLS (no row is updated, no error)');
+SELECT ok(public.shoptest_try(format($$UPDATE public.items SET shopify_level_updated_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item')) IN ('ok:0', 'err:P0001:Shopify sync fields can only be changed by the sync'),
+  'other-vendor shopify_level_updated_at: an employee session UPDATE updates no row (RLS) or is refused by the guard');
 
-SELECT lives_ok(format($$UPDATE public.items SET last_sync_source = 'shopify' WHERE id = %L$$, :'ov_item'),
-  'other-vendor last_sync_source: an employee session UPDATE is stopped by RLS (no row is updated, no error)');
+SELECT ok(public.shoptest_try(format($$UPDATE public.items SET last_sync_source = 'shopify' WHERE id = %L$$, :'ov_item')) IN ('ok:0', 'err:P0001:Shopify sync fields can only be changed by the sync'),
+  'other-vendor last_sync_source: an employee session UPDATE updates no row (RLS) or is refused by the guard');
 
-SELECT lives_ok(format($$UPDATE public.items SET last_synced_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item'),
-  'other-vendor last_synced_at: an employee session UPDATE is stopped by RLS (no row is updated, no error)');
+SELECT ok(public.shoptest_try(format($$UPDATE public.items SET last_synced_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item')) IN ('ok:0', 'err:P0001:Shopify sync fields can only be changed by the sync'),
+  'other-vendor last_synced_at: an employee session UPDATE updates no row (RLS) or is refused by the guard');
 
 RESET ROLE;
 SELECT is((SELECT (shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text
@@ -842,11 +855,12 @@ SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000003', TRUE);
 
-SELECT lives_ok(format($$UPDATE public.items SET price = price + 1 WHERE id = %L$$, :'ov_legacy'),
-  'other-vendor legacy values: an employee UPDATE is stopped by RLS (no row, no error)');
+SELECT public.shoptest_try(format($$UPDATE public.items SET price = price + 1 WHERE id = %L$$, :'ov_legacy')) AS emp_price \gset
 RESET ROLE;
-SELECT is((SELECT price::int FROM public.items WHERE id = :'ov_legacy'), 14,
-  'other-vendor legacy values: the four price edits (service_role, owner, admin, vendor) applied, the employee one did not');
+SELECT ok(:'emp_price' IN ('ok:0', 'ok:1'),
+  'other-vendor legacy values: an employee price UPDATE is never refused by the guards (no row without an employee policy, one row with it)');
+SELECT is((SELECT price::int FROM public.items WHERE id = :'ov_legacy'), 14 + (:'emp_price' = 'ok:1')::int,
+  'other-vendor legacy values: the four price edits (service_role, owner, admin, vendor) applied, and the employee one only where an employee policy exists');
 SELECT is((SELECT (shopify_available, last_sync_source)::text FROM public.items WHERE id = :'ov_legacy'), '(7,shopify)',
   'legacy values are untouched by unrelated edits');
 
@@ -914,11 +928,15 @@ SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000003', TRUE);
 
-SELECT lives_ok(format($$UPDATE public.items SET shopify_available = NULL, last_sync_source = NULL WHERE id = %L$$, :'ov_legacy'),
-  'other-vendor legacy values: an employee clearing is stopped by RLS (no row, no error)');
+SELECT public.shoptest_try(format($$UPDATE public.items SET shopify_available = NULL, last_sync_source = NULL WHERE id = %L$$, :'ov_legacy')) AS emp_clear \gset
 RESET ROLE;
-SELECT is((SELECT (shopify_available, last_sync_source)::text FROM public.items WHERE id = :'ov_legacy'), '(7,shopify)',
-  'the employee clearing changed nothing');
+SELECT ok(:'emp_clear' IN ('ok:0', 'ok:1'), 'other-vendor legacy values: an employee clearing is never refused (no row, or one row with an employee policy)');
+SELECT is((SELECT (shopify_available, last_sync_source)::text FROM public.items WHERE id = :'ov_legacy'),
+  CASE WHEN :'emp_clear' = 'ok:1' THEN '(,)' ELSE '(7,shopify)' END,
+  'the employee clearing changed nothing, or cleared exactly those two columns where an employee policy exists');
+ALTER TABLE public.items DISABLE TRIGGER USER;
+UPDATE public.items SET shopify_available = 7, last_sync_source = 'shopify' WHERE id = :'ov_legacy';
+ALTER TABLE public.items ENABLE TRIGGER USER;
 SET LOCAL ROLE service_role;
 
 SELECT throws_ok(format($$UPDATE public.items SET shopify_available = 8 WHERE id = %L$$, :'ov_legacy'),
@@ -930,6 +948,174 @@ SELECT throws_ok(format($$UPDATE public.items SET last_sync_source = 'other' WHE
   'other-vendor last_sync_source: replacing a legacy value with a different value is refused for service_role');
 
 RESET ROLE;
+
+-- Variant with the employee UPDATE policy of 20260827120000_employee_inventory_access.sql created as a fixture
+-- (definition copied from that migration; rolled back with the transaction).
+DROP POLICY IF EXISTS "Employees can update inventory" ON public.items;
+CREATE POLICY "Employees can update inventory"
+ON public.items
+FOR UPDATE
+TO authenticated
+USING ((SELECT public.current_employee_id()) IS NOT NULL)
+WITH CHECK ((SELECT public.current_employee_id()) IS NOT NULL);
+RESET ROLE;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000003', TRUE);
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET price = 21 WHERE id = %L$$, :'ov_item')), 'ok:1',
+  'with the employee policy: an ordinary price edit of another vendor''s item succeeds');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET shopify_available = 5 WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync fields can only be changed by the sync',
+  'with the employee policy: an employee write of shopify_available on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET shopify_level_updated_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync fields can only be changed by the sync',
+  'with the employee policy: an employee write of shopify_level_updated_at on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET last_sync_source = 'shopify' WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync fields can only be changed by the sync',
+  'with the employee policy: an employee write of last_sync_source on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET last_synced_at = '2026-01-01T00:00:00Z'::timestamptz WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync fields can only be changed by the sync',
+  'with the employee policy: an employee write of last_synced_at on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET sync_enabled = TRUE WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync is limited to the configured vendor',
+  'with the employee policy: an employee write of sync_enabled on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET shopify_product_id = 'p-emp' WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync is limited to the configured vendor',
+  'with the employee policy: an employee write of shopify_product_id on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET shopify_variant_id = 'v-emp' WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync is limited to the configured vendor',
+  'with the employee policy: an employee write of shopify_variant_id on another vendor''s item is refused by the guards');
+SELECT is(public.shoptest_try(format($$UPDATE public.items SET shopify_inventory_item_id = 'i-emp' WHERE id = %L$$, :'ov_item')), 'err:P0001:Shopify sync is limited to the configured vendor',
+  'with the employee policy: an employee write of shopify_inventory_item_id on another vendor''s item is refused by the guards');
+RESET ROLE;
+SELECT is((SELECT (shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at, sync_enabled, shopify_inventory_item_id)::text
+           FROM public.items WHERE id = :'ov_item'), '(,,,,f,)',
+  'with the employee policy: the refused employee writes changed nothing');
+DROP POLICY "Employees can update inventory" ON public.items;
+
+-- Moving an item OUT of the sync vendor clears the four columns (never carries them to another vendor).
+\set mv_linked 'c2000000-0000-0000-0000-0000000000e4'
+
+RESET ROLE;
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)
+VALUES ('c2000000-0000-0000-0000-0000000000e5', :'aly', 'SHOPTEST-MV-owner', 'Move-out residue owner', 10, 3, 5, '2025-01-01T00:00:00Z', 'shopify', '2025-01-01T00:00:00Z');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+RESET ROLE;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000e5'$$, :'other'),
+  'move-out: owner moves an unlinked Alywillow item holding all four values to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text
+           FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000e5'), '(t,,,,)',
+  'move-out: after owner''s move the item belongs to the other vendor and all four columns are NULL');
+
+RESET ROLE;
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)
+VALUES ('c2000000-0000-0000-0000-0000000000e6', :'aly', 'SHOPTEST-MV-service_role', 'Move-out residue service_role', 10, 3, 5, '2025-01-01T00:00:00Z', 'shopify', '2025-01-01T00:00:00Z');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+RESET ROLE;
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000e6'$$, :'other'),
+  'move-out: service_role moves an unlinked Alywillow item holding all four values to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text
+           FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000e6'), '(t,,,,)',
+  'move-out: after service_role''s move the item belongs to the other vendor and all four columns are NULL');
+
+RESET ROLE;
+ALTER TABLE public.items DISABLE TRIGGER USER;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)
+VALUES ('c2000000-0000-0000-0000-0000000000e7', :'aly', 'SHOPTEST-MV-admin', 'Move-out residue admin', 10, 3, 5, '2025-01-01T00:00:00Z', 'shopify', '2025-01-01T00:00:00Z');
+ALTER TABLE public.items ENABLE TRIGGER USER;
+RESET ROLE;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000e7'$$, :'other'),
+  'move-out: admin moves an unlinked Alywillow item holding all four values to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text
+           FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000e7'), '(t,,,,)',
+  'move-out: after admin''s move the item belongs to the other vendor and all four columns are NULL');
+
+-- A value set in the same statement as the move: owner and service_role end with NULL; an admin session is
+-- refused earlier by items_shopify_sync_fields_guard (it fires before the clearing branch), nothing changes.
+RESET ROLE;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES
+  ('c2000000-0000-0000-0000-0000000000e8', :'aly', 'SHOPTEST-MV-set1', 'Move-out set 1', 10, 3),
+  ('c2000000-0000-0000-0000-0000000000e9', :'aly', 'SHOPTEST-MV-set2', 'Move-out set 2', 10, 3),
+  ('c2000000-0000-0000-0000-0000000000ea', :'aly', 'SHOPTEST-MV-set3', 'Move-out set 3', 10, 3);
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L, shopify_available = 9, last_sync_source = 'shopify', last_synced_at = now(),
+  shopify_level_updated_at = now() WHERE id = 'c2000000-0000-0000-0000-0000000000e8'$$, :'other'),
+  'move-out: the owner can move an item and set values in one statement');
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L, shopify_available = 9, last_sync_source = 'shopify', last_synced_at = now(),
+  shopify_level_updated_at = now() WHERE id = 'c2000000-0000-0000-0000-0000000000e9'$$, :'other'),
+  'move-out: service_role can move an item and set values in one statement');
+RESET ROLE;
+SELECT is((SELECT count(*)::int FROM public.items WHERE id IN ('c2000000-0000-0000-0000-0000000000e8', 'c2000000-0000-0000-0000-0000000000e9')
+           AND consignor_id = :'other'::uuid AND shopify_available IS NULL AND shopify_level_updated_at IS NULL
+           AND last_sync_source IS NULL AND last_synced_at IS NULL), 2,
+  'move-out: a value set in the same statement as the move does not survive (all four NULL)');
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT throws_ok(format($$UPDATE public.items SET consignor_id = %L, shopify_available = 9 WHERE id = 'c2000000-0000-0000-0000-0000000000ea'$$, :'other'),
+  'P0001', 'Shopify sync fields can only be changed by the sync',
+  'move-out: an admin session setting a value in the same statement is refused (the item stays where it was)');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'aly'::uuid, shopify_available)::text FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000ea'), '(t,)',
+  'move-out: the refused admin statement changed nothing');
+
+-- Two-statement bounce: other -> Alywillow with values -> other. The final row has all four NULL.
+RESET ROLE;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES ('c2000000-0000-0000-0000-0000000000f1', :'other', 'SHOPTEST-BN-owner', 'Bounce owner', 10, 3);
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L, shopify_available = 5, last_synced_at = now(), last_sync_source = 'shopify',
+  shopify_level_updated_at = now() WHERE id = 'c2000000-0000-0000-0000-0000000000f1'$$, :'aly'),
+  'bounce: owner moves an item into Alywillow and sets the values (the sync vendor may hold them)');
+RESET ROLE;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000f1'$$, :'other'),
+  'bounce: owner moves it back out to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000f1'), '(t,,,,)',
+  'bounce: after owner''s round trip the other vendor''s item holds no sync value');
+RESET ROLE;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES ('c2000000-0000-0000-0000-0000000000f2', :'other', 'SHOPTEST-BN-service_role', 'Bounce service_role', 10, 3);
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L, shopify_available = 5, last_synced_at = now(), last_sync_source = 'shopify',
+  shopify_level_updated_at = now() WHERE id = 'c2000000-0000-0000-0000-0000000000f2'$$, :'aly'),
+  'bounce: service_role moves an item into Alywillow and sets the values (the sync vendor may hold them)');
+RESET ROLE;
+SET LOCAL ROLE service_role;
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000f2'$$, :'other'),
+  'bounce: service_role moves it back out to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000f2'), '(t,,,,)',
+  'bounce: after service_role''s round trip the other vendor''s item holds no sync value');
+RESET ROLE;
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity) VALUES ('c2000000-0000-0000-0000-0000000000f3', :'other', 'SHOPTEST-BN-admin', 'Bounce admin', 10, 3);
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000f3'$$, :'aly'),
+  'bounce: an admin session moves an item into Alywillow');
+RESET ROLE;
+ALTER TABLE public.items DISABLE TRIGGER USER;
+UPDATE public.items SET shopify_available = 5, last_synced_at = now(), last_sync_source = 'shopify', shopify_level_updated_at = now() WHERE id = 'c2000000-0000-0000-0000-0000000000f3';
+ALTER TABLE public.items ENABLE TRIGGER USER;
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000001', TRUE);
+SELECT lives_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = 'c2000000-0000-0000-0000-0000000000f3'$$, :'other'),
+  'bounce: admin moves it back out to another vendor');
+RESET ROLE;
+SELECT is((SELECT (consignor_id = :'other'::uuid, shopify_available, shopify_level_updated_at, last_sync_source, last_synced_at)::text FROM public.items WHERE id = 'c2000000-0000-0000-0000-0000000000f3'), '(t,,,,)',
+  'bounce: after admin''s round trip the other vendor''s item holds no sync value');
+
+-- A linked or sync-on item still cannot leave (link guard, unchanged).
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled, shopify_inventory_item_id)
+VALUES (:'mv_linked', :'aly', 'SHOPTEST-MV-linked', 'Move-out linked', 10, 3, TRUE, 'inv-mv-linked');
+SELECT throws_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'other', :'mv_linked'),
+  'P0001', 'Shopify sync is limited to the configured vendor', 'move-out: a linked, sync-on item still cannot be moved to another vendor');
+SET LOCAL ROLE service_role;
+SELECT throws_ok(format($$UPDATE public.items SET consignor_id = %L WHERE id = %L$$, :'other', :'mv_linked'),
+  'P0001', 'Shopify sync is limited to the configured vendor', 'move-out: a linked, sync-on item still cannot be moved by service_role either');
+RESET ROLE;
+SELECT is((SELECT consignor_id FROM public.items WHERE id = :'mv_linked'), :'aly'::uuid, 'the linked item stayed with Alywillow');
 
 -- Positive side: for the sync vendor's items the same columns are still written.
 SET LOCAL ROLE service_role;

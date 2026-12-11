@@ -89,7 +89,7 @@ A third rule goes with them: **no RavenPOS item is ever deleted by this feature.
 | The sync configuration is pinned to the Alywillow vendor by a database CHECK. Pointing it at another vendor would need a new migration. | `shopify_config_consignor_is_alywillow` in `supabase/migrations/20261210120000_shopify_sync_foundation.sql` |
 | Synced is defined in one SQL function, `public.shopify_sync_consignor_id()`: the flag **and** the Alywillow vendor. Leftover flags on other vendors' items from the retired old sync are inert. | foundation migration; `src/lib/syncedQuantity.ts` (`isSyncedItem`); `tests/shopify/syncedQuantity.test.ts` pins the client constant to the migration |
 | A trigger refuses to link, enable or sync any item of another vendor, and refuses to move a linked item to another vendor. | `items_shopify_link_guard` in the foundation migration |
-| A trigger refuses client changes to the Shopify fields of items. A second trigger makes the guard cover every sync column for every role on any other vendor's item, including the server's own key. | `items_shopify_sync_fields_guard` in `20261210123000_shopify_sync_rollout_rpcs.sql`; `items_shopify_sync_other_vendor_guard` in `20261210129000_shopify_other_vendor_guard_all_roles.sql` |
+| A trigger refuses client changes to the Shopify fields of items. A second trigger makes the guard cover every sync column for every role on any other vendor's item, including the server's own key; an item moved from Alywillow to another vendor has its sync values cleared. | `items_shopify_sync_fields_guard` in `20261210123000_shopify_sync_rollout_rpcs.sql`; `items_shopify_sync_other_vendor_guard` in `20261210129000_shopify_other_vendor_guard_all_roles.sql` |
 | The quantity guard and the queue trigger act only on synced items. For every other item the quantity path is exactly what it was before. | `items_shopify_quantity_guard`, `items_shopify_outbox` in `20261210121000_shopify_sync_quantity_paths.sql` |
 | Every sync function that writes `items` filters on the configured vendor in SQL as well. | `20261210122000_shopify_sync_core_rpcs.sql`, `20261210123000_shopify_sync_rollout_rpcs.sql` |
 | The unique index on the Shopify inventory item id covers Alywillow's items only, so leftovers elsewhere cannot block or be changed. | foundation migration |
@@ -263,6 +263,10 @@ Restoring a backup is a developer job, and it has not been rehearsed for this pr
 The new functions read columns and call functions that the migrations create. Deploying them first would make them fail.
 
 Run `supabase projects list`. The marker must be on the project you mean (the test project during the dry run, production for the real release). If it is not, stop.
+
+Apply the migrations when the shop is quiet: the last migration takes a brief exclusive lock on the `items` table and waits behind any long-running transaction.
+
+Then run `supabase migration list` (read-only) and confirm the ONLY files not yet applied are the eleven listed below. If an older migration shows as not applied, STOP and ask your developer (for example `20260827120000_employee_inventory_access.sql`).
 
 ```bash
 supabase db push

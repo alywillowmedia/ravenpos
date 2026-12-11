@@ -429,8 +429,8 @@ SELECT is((SELECT sum(delta)::int FROM public.shopify_outbox), 0 - 1 + 3 - 2 + 1
   'phase 6: the queued deltas are exactly the adjustments');
 SELECT is(:'direct_abs_admin'::text, 'err:P0001:This item is synced with Shopify. Use an adjustment instead of setting the quantity.',
   'phase 6: an admin cannot write an absolute quantity on a synced item');
-SELECT is(:'direct_abs_emp'::text, 'ok:0',
-  'phase 6: an employee session cannot write an absolute quantity on a synced item either (items are not writable by employees at all: no row is updated)');
+SELECT ok(:'direct_abs_emp'::text IN ('ok:0', 'err:P0001:This item is synced with Shopify. Use an adjustment instead of setting the quantity.'),
+  'phase 6: an employee session cannot write an absolute quantity on a synced item either (no row is updated when the database has no employee UPDATE policy on items, or the quantity guard refuses it when it has one)');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'i9'), wf_proof.lvl(:'i9'::uuid),
   'phase 6: item 9 kept its quantity after both refused writes');
 SELECT * FROM wf_proof.check_phase('phase 6 (adjustments)');
@@ -720,8 +720,8 @@ SELECT wf_proof.attempt('13c', 'admin session', 'setting ' || col || ' on anothe
 SELECT wf_proof.attempt('13c', 'admin session', 'setting ' || col || ' on a real other-vendor item is refused',
   format('UPDATE public.items SET %s WHERE id = %L', assignment, :'real_pos'), expected_client) FROM wf_proof.cols ORDER BY n;
 SELECT wf_proof.become('authenticated', :'staff_user');
-SELECT wf_proof.attempt('13c', 'employee session', 'setting ' || col || ' on another vendor''s item has no effect (employees cannot update items at all: no row is updated)',
-  format('UPDATE public.items SET %s WHERE id = %L', assignment, :'oa'), 'ok:0') FROM wf_proof.cols ORDER BY n;
+SELECT wf_proof.attempt('13c-emp', 'employee session', 'setting ' || col || ' on another vendor''s item has no effect (no row is updated without an employee UPDATE policy on items; with one, exactly the guard''s error)',
+  format('UPDATE public.items SET %s WHERE id = %L', assignment, :'oa'), expected_client) FROM wf_proof.cols ORDER BY n;
 SELECT wf_proof.become('authenticated', :'other_vendor_user');
 SELECT wf_proof.attempt('13c', 'the other vendor''s own login', 'setting ' || col || ' on its own item is refused',
   format('UPDATE public.items SET %s WHERE id = %L', assignment, :'oa'), expected_client) FROM wf_proof.cols ORDER BY n;
@@ -742,6 +742,7 @@ SELECT wf_proof.attempt('13c', 'anon session', 'setting sync_enabled on another 
 RESET ROLE;
 SELECT wf_proof.fp_other_items() = (SELECT v FROM wf_proof.baseline WHERE k = 'other_items_fp') AS same_c \gset
 SELECT is(result, expected, who || ': ' || what) FROM wf_proof.attempts WHERE grp = '13c' ORDER BY seq;
+SELECT ok(result IN ('ok:0', expected), who || ': ' || what) FROM wf_proof.attempts WHERE grp = '13c-emp' ORDER BY seq;
 SELECT is(:'same_c'::boolean, TRUE, '13c: every other-vendor item is byte-identical after all those attempts');
 ROLLBACK TO SAVEPOINT n13c;
 SELECT * FROM wf_proof.check_phase('phase 13c (direct sync-column writes on other vendors'' items)', 2, 3);

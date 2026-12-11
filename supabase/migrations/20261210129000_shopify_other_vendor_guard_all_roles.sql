@@ -16,7 +16,8 @@
 -- the new row is the sync vendor's): a column may not be set to a non-NULL value that
 -- differs from the old one. Leaving it unchanged or clearing it to NULL stays allowed, so
 -- legacy cleanup works and an unrelated edit of a row that already holds a legacy value
--- never fails.
+-- never fails. An UPDATE that moves an item out of the sync vendor clears the four columns
+-- (see the last branch), so a move cannot carry sync values to another vendor.
 CREATE OR REPLACE FUNCTION public.items_shopify_sync_other_vendor_guard()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -43,6 +44,17 @@ BEGIN
       RAISE EXCEPTION 'Shopify sync fields can only be changed by the sync'
         USING ERRCODE = 'P0001';
     END IF;
+  ELSIF TG_OP = 'UPDATE'
+        AND OLD.consignor_id IS NOT DISTINCT FROM public.shopify_sync_consignor_id()
+        AND NEW.consignor_id IS DISTINCT FROM public.shopify_sync_consignor_id() THEN
+    -- An item moved out of the sync vendor takes no sync values with it (they mean nothing
+    -- for another vendor, and without this a two-step move would carry them over). Cleared,
+    -- not refused, so reassigning an unlinked item keeps working; a value set in the same
+    -- statement does not survive either. Linked / sync-on items are refused by the link guard.
+    NEW.shopify_available := NULL;
+    NEW.shopify_level_updated_at := NULL;
+    NEW.last_sync_source := NULL;
+    NEW.last_synced_at := NULL;
   END IF;
   RETURN NEW;
 END;
