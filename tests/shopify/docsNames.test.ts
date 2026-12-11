@@ -85,8 +85,6 @@ const UI_LABELS = [
     'Checks against Shopify may have stopped',
     'Could not reach the sync service',
     'Shopify has not given RavenPOS the access it needs',
-    'selling anyway',
-    'Adjust by',
     // Alert wording, recovery point kinds, activity wording
     'Sync was paused',
     'A change could not be delivered to Shopify',
@@ -100,6 +98,9 @@ const UI_LABELS = [
     'Saved automatically before a restore',
     'Received from Shopify',
 ];
+
+// Labels that live on the registers, not on the Shopify page: looked for anywhere in src/.
+const REGISTER_LABELS = ['selling anyway', 'Adjust by'];
 
 // Messages written by the server (functions or migrations), quoted in the runbook.
 const SERVER_MESSAGES = [
@@ -116,13 +117,12 @@ const SERVER_MESSAGES = [
 // Names that are data or generic words, not code: allowed in backticks without being found in the code.
 const NOT_CODE = new Set(['true', 'false', 'skipped: true', 'RESTORE', 'REMOVE', 'gid://ravenpos/ShopifyOutbox/', 'ALY-...', 'ALY-SAL-PEL', 'ALY-SAL-PEL-BAG', 'ALY-LPU-001']);
 // Columns and tables that live in extensions (pg_cron, pg_net) or system views, not in this repository's migrations.
-const EXTENSION_NAMES = new Set(['cron.job', 'cron.job_run_details', 'net._http_response', 'pg_policies', 'jobname', 'status_code', 'return_message', 'start_time', 'job_run_details', '_http_response', 'cron.unschedule', 'cron.schedule', 'return_message']);
+const EXTENSION_NAMES = new Set(['cron.job', 'cron.job_run_details', 'net._http_response', 'pg_policies', 'jobname', 'status_code', 'return_message', 'start_time', 'job_run_details', '_http_response', 'cron.unschedule', 'cron.schedule', 'vault.secrets', 'vault.decrypted_secrets', 'vault.create_secret', 'vault.update_secret']);
 // Old secrets the runbook says are no longer read: asserted below to really be unread.
 const RETIRED_SECRETS = ['SHOPIFY_STORE_NAME', 'SHOPIFY_LOCATION_ID', 'SHOPIFY_API_VERSION', 'SHOPIFY_WEBHOOK_SECRET'];
 // Secrets the release step tells the owner to set: each must be read by a function.
 const RELEASE_SECRETS = ['SHOPIFY_CLIENT_ID', 'SHOPIFY_CLIENT_SECRET', 'SHOPIFY_SYNC_CRON_SECRET', 'SHOPIFY_SYNC_ALERT_EMAIL', 'RESEND_API_KEY'];
-const CLI_COMMANDS = new Set(['db push', 'functions deploy', 'functions list', 'secrets set', 'secrets list']);
-const NON_SHOPIFY_NODE_ARGS = new Set<string>();
+const CLI_COMMANDS = new Set(['db push', 'functions deploy', 'functions list', 'secrets set', 'secrets list', 'projects list']);
 
 function walk(dir: string, accept: (name: string) => boolean): string[] {
     const out: string[] = [];
@@ -138,6 +138,16 @@ function walk(dir: string, accept: (name: string) => boolean): string[] {
 const read = (files: string[]) => files.map((f) => readFileSync(f, 'utf8')).join('\n');
 const SRC = read(walk(join(ROOT, 'src'), (n) => /\.(ts|tsx)$/.test(n)));
 const FUNCTIONS = read(walk(join(ROOT, 'supabase', 'functions'), (n) => n.endsWith('.ts')));
+// Labels the runbook tells the owner to press are looked for in the Shopify page's own files, so a generic word
+// ("Status", "Queue", "Retry") cannot be satisfied by an unrelated screen.
+const PAGE_FILES = [
+    join(ROOT, 'src', 'pages', 'ShopifySetup.tsx'),
+    join(ROOT, 'src', 'components', 'integrations', 'ShopifySync.tsx'),
+    join(ROOT, 'src', 'components', 'layout', 'portalNavigation.ts'),
+    ...walk(join(ROOT, 'src', 'components', 'integrations', 'shopify'), (n) => /\.(ts|tsx)$/.test(n)),
+    ...walk(join(ROOT, 'src', 'lib'), (n) => /^shopifySync.*\.ts$/.test(n)),
+];
+const PAGE_SRC = read(PAGE_FILES);
 const MIGRATIONS = read(walk(join(ROOT, 'supabase', 'migrations'), (n) => n.endsWith('.sql')));
 // The base tables (items, consignors, ...) come from schema.sql; the migrations build on it.
 const BASE_SCHEMA = readFileSync(join(ROOT, 'supabase', 'schema.sql'), 'utf8');
@@ -162,8 +172,75 @@ const quoted = [...new Set([...proseNoCode.matchAll(/"([^"\n]+)"/g)].map((m) => 
 
 const denoEnvNames = new Set([...FUNCTIONS.matchAll(/Deno\.env\.get\('([A-Z0-9_]+)'\)/g)].map((m) => m[1]));
 const functionNames = new Set([...CONFIG.matchAll(/^\[functions\.([a-z0-9-]+)\]/gm)].map((m) => m[1]));
-const definedFunctions = new Set([...MIGRATIONS.matchAll(/FUNCTION\s+(?:public\.)?([a-z_][a-z0-9_]*)\s*\(/gi)].map((m) => m[1].toLowerCase()));
+// Function name -> parameter lists of its latest definitions, replaying every CREATE and DROP in migration order,
+// so a function that a later migration drops (and does not create again) is not "defined".
+const functionSignatures = new Map<string, string[]>();
+for (const file of walk(join(ROOT, 'supabase', 'migrations'), (n) => n.endsWith('.sql')).sort()) {
+    const sql = readFileSync(file, 'utf8');
+    for (const m of sql.matchAll(/(CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION|DROP\s+FUNCTION(?:\s+IF\s+EXISTS)?)\s+(?:public\.)?([a-z_][a-z0-9_]*)\s*\(/gi)) {
+        const name = m[2].toLowerCase();
+        const open = (m.index as number) + m[0].length;
+        let depth = 1;
+        let end = open;
+        while (end < sql.length && depth > 0) {
+            if (sql[end] === '(') depth++;
+            else if (sql[end] === ')') depth--;
+            end++;
+        }
+        const params = sql.slice(open, end - 1);
+        const kept = (functionSignatures.get(name) ?? []).filter((sig) => !sameTypes(sig, params));
+        if (/^DROP/i.test(m[1])) {
+            if (kept.length > 0) functionSignatures.set(name, kept);
+            else functionSignatures.delete(name);
+        } else {
+            functionSignatures.set(name, [...kept, params]);
+        }
+    }
+}
+const definedFunctions = new Set(functionSignatures.keys());
 const definedTables = new Set([...(BASE_SCHEMA + '\n' + MIGRATIONS).matchAll(/CREATE TABLE(?: IF NOT EXISTS)?\s+(?:public\.)?([a-z_][a-z0-9_]*)/gi)].map((m) => m[1].toLowerCase()));
+
+/** Top-level comma split (ignores commas inside brackets and single quotes). */
+function splitTopLevel(text: string): string[] {
+    const parts: string[] = [];
+    let depth = 0;
+    let quote = false;
+    let current = '';
+    for (const c of text) {
+        if (c === "'") quote = !quote;
+        if (!quote && (c === '(' || c === '[')) depth++;
+        if (!quote && (c === ')' || c === ']')) depth--;
+        if (!quote && depth === 0 && c === ',') {
+            parts.push(current.trim());
+            current = '';
+        } else current += c;
+    }
+    if (current.trim() !== '') parts.push(current.trim());
+    return parts;
+}
+
+/** The parameter types of a parameter list, e.g. "p_a uuid, p_b boolean DEFAULT false" -> "uuid,boolean". */
+function paramTypes(params: string): string {
+    return splitTopLevel(params)
+        .map((p) => p.replace(/\s+DEFAULT\s+[\s\S]*$/i, '').replace(/^(?:IN|OUT|INOUT)\s+/i, '').trim().split(/\s+/).slice(1).join(' '))
+        .join(',')
+        .toLowerCase();
+}
+
+function sameTypes(a: string, b: string): boolean {
+    return paramTypes(a) === paramTypes(b);
+}
+
+/** [min, max] number of arguments the latest definitions of a function accept (a default makes the minimum smaller). */
+function arity(name: string): [number, number][] {
+    return (functionSignatures.get(name) ?? []).map((params) => {
+        const list = splitTopLevel(params);
+        return [list.filter((p) => !/\sDEFAULT\s/i.test(p)).length, list.length] as [number, number];
+    });
+}
+
+// Column names the runbook's own SQL gives to its results (select ... as url_set).
+const docAliases = new Set([...fences.join('\n').matchAll(/\bas\s+([a-z_][a-z0-9_]*)/gi)].map((m) => m[1].toLowerCase()));
 
 describe('docs/SHOPIFY_SYNC.md names', () => {
     it('reads the document and finds the things it must check', () => {
@@ -178,6 +255,10 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
     describe('labels', () => {
         it('every listed label exists verbatim in src/ and in the runbook', () => {
             for (const label of UI_LABELS) {
+                expect(PAGE_SRC.includes(label), `"${label}" not found in the Shopify page files`).toBe(true);
+                expect(DOC.includes(label), `"${label}" not found in the runbook`).toBe(true);
+            }
+            for (const label of REGISTER_LABELS) {
                 expect(SRC.includes(label), `"${label}" not found in src/`).toBe(true);
                 expect(DOC.includes(label), `"${label}" not found in the runbook`).toBe(true);
             }
@@ -295,6 +376,7 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
                     continue;
                 }
                 // everything else (snake_case, camelCase, words): must be a word somewhere in the code
+                if (docAliases.has(token)) continue;
                 if (!hasWord(ALL_CODE, token) && !hasWord(MIGRATIONS, token.replace(/^public\./, ''))) unchecked.push(token);
             }
             expect(unchecked, 'backticked names not found anywhere in the code').toEqual([]);
@@ -304,8 +386,27 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
     describe('commands and SQL in code blocks', () => {
         it('every public function the SQL calls exists in a migration', () => {
             const names = [...fences.join('\n').matchAll(/\bpublic\.([a-z_][a-z0-9_]*)\s*\(/g)].map((m) => m[1]);
-            expect([...new Set(names)].sort()).toEqual(['restore_shopify_sync_snapshot', 'set_shopify_sync_paused', 'shopify_sync_schedule_jobs']);
+            expect([...new Set(names)].sort()).toEqual(['restore_shopify_sync_snapshot', 'set_shopify_sync_paused', 'shopify_sync_schedule_jobs', 'shopify_sync_setting', 'void_shopify_outbox']);
             for (const n of names) expect(definedFunctions.has(n), `public.${n}()`).toBe(true);
+        });
+
+        it('every public function call in the SQL passes a number of arguments the function accepts', () => {
+            const text = fences.join('\n');
+            const calls = [...text.matchAll(/\bpublic\.([a-z_][a-z0-9_]*)\(/g)];
+            expect(calls.length).toBeGreaterThan(5);
+            for (const m of calls) {
+                const open = (m.index as number) + m[0].length;
+                let depth = 1;
+                let end = open;
+                while (end < text.length && depth > 0) {
+                    if (text[end] === '(') depth++;
+                    else if (text[end] === ')') depth--;
+                    end++;
+                }
+                const args = splitTopLevel(text.slice(open, end - 1)).length;
+                const ok = arity(m[1]).some(([min, max]) => args >= min && args <= max);
+                expect(ok, `public.${m[1]}() is called with ${args} arguments; accepted: ${JSON.stringify(arity(m[1]))}`).toBe(true);
+            }
         });
 
         it('every function deployed in the runbook is configured, has a folder, and verify_jwt is false for all eight', () => {
@@ -333,7 +434,11 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
         it('npm scripts, CLI commands and exported variables used in the blocks exist', () => {
             const text = fences.join('\n');
             for (const m of text.matchAll(/npm run ([\w:-]+)/g)) expect(PKG.scripts[m[1]], `npm run ${m[1]}`).toBeDefined();
-            for (const m of text.matchAll(/^\s*supabase ([a-z]+ [a-z]+)/gm)) expect(CLI_COMMANDS.has(m[1]), `supabase ${m[1]}`).toBe(true);
+            for (const m of text.matchAll(/^\s*supabase (.+)$/gm)) {
+                const link = /^link --project-ref <(TEST-PROJECT-REF|PRODUCTION-REF)>$/.test(m[1].trim());
+                const known = CLI_COMMANDS.has((/^([a-z]+ [a-z]+)/.exec(m[1]) ?? [])[1] ?? '');
+                expect(link || known, `supabase ${m[1]}`).toBe(true);
+            }
             for (const m of text.matchAll(/^export ([A-Z_]+)=/gm)) expect(hasWord(SCRIPTS, m[1]), `export ${m[1]}`).toBe(true);
             for (const m of text.matchAll(/app\.settings\.[a-z_]+/g)) expect(MIGRATIONS.includes(m[0]), m[0]).toBe(true);
         });
@@ -413,10 +518,12 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
             expect(rows.sort()).toEqual([...kinds].sort());
         });
 
-        it('every queue and recovery point wording quoted in the runbook is the page\'s wording', () => {
-            expect(NON_SHOPIFY_NODE_ARGS.size).toBe(0);
-            // The doc and the page name the same set of undo kinds.
-            for (const kind of ['setup', 'pre_enable', 'pre_restore']) expect(MIGRATIONS.includes(`'${kind}'`), kind).toBe(true);
+        it('the Vault secret names in the runbook are the names the settings helper reads', () => {
+            const helper = readFileSync(join(ROOT, 'supabase', 'migrations', '20261210128000_shopify_sync_settings_from_vault.sql'), 'utf8');
+            for (const name of ['shopify_sync_supabase_url', 'shopify_sync_cron_secret']) {
+                expect(helper.includes(`'${name}'`), `${name} read by shopify_sync_setting`).toBe(true);
+                expect(DOC.includes(`'${name}'`), `${name} stored in the runbook`).toBe(true);
+            }
         });
     });
 });
@@ -456,6 +563,6 @@ function checkSql(sql: string): void {
     for (const m of bare.matchAll(/(?<![A-Za-z0-9_.])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?![A-Za-z0-9_])/g)) {
         const word = m[1];
         if (aliases.has(word) || EXTENSION_NAMES.has(word)) continue;
-        expect(hasWord(MIGRATIONS, word) || hasWord(ALL_CODE, word), `SQL name ${word} not found in the migrations`).toBe(true);
+        expect(hasWord(BASE_SCHEMA + '\n' + MIGRATIONS, word), `SQL name ${word} not found in the base schema or the migrations`).toBe(true);
     }
 }

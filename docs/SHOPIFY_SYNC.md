@@ -2,7 +2,7 @@
 
 This document is for the shop owner and for whoever runs the release. It says how the sync works, how to switch it on safely against the real store, how to stop it, and what to do when it complains.
 
-Read sections 3 and 4 completely before you touch production. Every command and button name here was checked against the code. Anything that was **not** run for real is listed in section 9.
+Read sections 3 and 4 completely before you touch production. The names, commands and numbers in this document are checked against the code by an automated test (`tests/shopify/docsNames.test.ts`); the step-by-step descriptions were read against the code by hand. Anything that was **not** run for real is listed in section 9.
 
 Contents:
 
@@ -16,6 +16,15 @@ Contents:
 8. Day-to-day rules for staff
 9. Known limits and things not yet proven
 10. Where things live in the code
+
+Words used in this document:
+
+- **Webhook:** a message Shopify sends to RavenPOS the moment something changes in the shop (here: a stock count).
+- **Queue (the outbox):** the list in the database of changes waiting to be sent to Shopify. The page calls it the "Queue".
+- **Idempotency key:** a label sent with every change so that if the same change reaches Shopify twice, Shopify applies it once.
+- **Edge function:** a small program that runs on Supabase's servers (the worker, the webhook receiver, the check, the page's helper).
+- **Supabase Vault:** Supabase's encrypted store for secrets, kept inside the database.
+- **pgTAP, Vitest, Deno, GraphQL:** names of testing tools, the runtime the functions run on, and the kind of request Shopify accepts. You do not need to use them; they appear in the lists of where things live.
 
 ---
 
@@ -65,11 +74,11 @@ A third rule goes with them: **no RavenPOS item is ever deleted by this feature.
 
 | Point | Where |
 |-------|-------|
-| The Shopify app is granted only `read_products`, `read_inventory`, `write_inventory`, `read_locations`. Without a product-write permission Shopify itself refuses to delete or edit products, no matter what RavenPOS does. | Shopify app setup (section 4, Alywillow's side); `ALLOWED_SCOPES` in `supabase/functions/_shared/shopifySync/types.ts` |
-| The worker and the check read the app's granted permissions on every run. Any permission beyond the four, or a missing one, pauses the sync. | `assertScopes` in `supabase/functions/_shared/shopifySync/client.ts`; `checkScopesOrPause` in `supabase/functions/_shared/shopifySync/worker.ts` |
+| The Shopify app is granted only `read_products`, `read_inventory`, `write_inventory`, `read_locations`. These permissions stop product, variant, price, image and collection edits and deletes: Shopify itself refuses them, no matter what RavenPOS does. They do not stop every other kind of inventory operation: `write_inventory` also allows setting a count to a total, switching stock off at a location, and editing an inventory item's fields (tracking, cost). Those are blocked only by RavenPOS's own fixed list of operations (next rows). | Shopify app setup (section 4, Alywillow's side); `ALLOWED_SCOPES` in `supabase/functions/_shared/shopifySync/types.ts` |
+| The worker and the scheduled or confirmed check read the app's granted permissions on every run. Any permission beyond the four, or a missing one, pauses the sync. (Nothing runs while sync is paused, and a preview does not check them; the check happens when you confirm a resume.) | `assertScopes` in `supabase/functions/_shared/shopifySync/client.ts`; `checkScopesOrPause` in `supabase/functions/_shared/shopifySync/worker.ts` |
 | All Shopify traffic goes through one file. It holds eight fixed GraphQL documents (five reads and three writes) and refuses any other operation name. No function accepts query text from a caller. | `supabase/functions/_shared/shopifySync/client.ts` (`DOCUMENTS`, `ALLOWED_OPERATIONS` in `types.ts`) |
 | The only writes are `inventoryAdjustQuantities` (a plus or minus change), `webhookSubscriptionCreate` and `webhookSubscriptionDelete`. The mutation that sets a count to a total is not present anywhere. | same |
-| A test scans every file under `supabase/functions` and fails if a product mutation, an inventory mutation other than the adjust, any other Shopify mutation, or a direct call to a Shopify address appears outside the client. | `tests/shopify/allowList.test.ts` |
+| Together with the fixed list above, a test scans every file under `supabase/functions` and fails if a product mutation, an inventory mutation other than the adjust, any other Shopify mutation, or a direct call to a Shopify address appears outside the client. | `tests/shopify/allowList.test.ts` |
 | The retired old functions are stubs that call nothing. | `tests/shopify/retiredPaths.test.ts` |
 | Outbound changes are deltas only. A RavenPOS bug cannot stamp a wrong total on Shopify's count. | `adjustAvailable` in `client.ts` |
 
@@ -91,6 +100,28 @@ A third rule goes with them: **no RavenPOS item is ever deleted by this feature.
 ## 3. Before the real store: a dry run
 
 **Do this first.** Run the whole rollout once against a free Shopify development store (free; made from a Shopify developer account) before Alywillow's real store is connected. A mistake in a dry run costs nothing.
+
+**Before you type any command: point the tools at the test project.** In this repository the Supabase command line is already linked to the **production** project: the link is saved in `supabase/.temp/project-ref`, which is tracked in git, so every checkout starts linked to production. Without the steps below, `supabase db push` and `supabase secrets set` in section 4 would change production.
+
+1. Link the command line to the test project, then check it:
+
+   ```bash
+   supabase link --project-ref <TEST-PROJECT-REF>
+   supabase projects list
+   ```
+
+   In the list, the row with the marker (a filled circle) is the project every command will use. It must be the test project. If it is not, stop.
+2. Run the web app against the test project: put the test project's address and key in `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` (your own local `.env`), start it with `npm run dev`, and open the admin page there. Never use the production site or a production-connected app for the dry run.
+3. Run every SQL editor query in the test project's dashboard, not production's.
+
+When the dry run is finished, point the tools back and check before release step 1:
+
+```bash
+supabase link --project-ref <PRODUCTION-REF>
+supabase projects list
+```
+
+The marker must be on the production project, and the app's `.env` must be back to production.
 
 Rules for the dry run:
 
@@ -132,7 +163,13 @@ Do them in this order. Do not skip ahead. Each step says how to confirm it worke
 
 #### Release step 1. Pre-flight (read-only)
 
-Nothing is changed. Open the Supabase dashboard for the production project, SQL editor, and paste each query **one at a time** (the editor only shows the last result).
+Nothing is changed. First check which project the command line points at (this is read-only). The repository's link points at production by default, and a dry run may have left it on the test project:
+
+```bash
+supabase projects list
+```
+
+The marker must be on the production project. Then open the Supabase dashboard for the production project, SQL editor, and paste each query **one at a time** (the editor only shows the last result).
 
 **1a. Duplicate Shopify links.** Must return no rows.
 
@@ -157,7 +194,7 @@ having count(*) > 1;
 
 If this returns rows, stop and ask your developer to resolve them before going on.
 
-**1b. Items carrying the old Shopify flags, by vendor.** Expect none or only old test data. These flags become inert on other vendors; nothing is changed on them.
+**1b. Items carrying the old Shopify flags, by vendor.** Alywillow must show no row, or `sync_on` and `linked` both 0. Flags on other vendors' items are expected and become inert; nothing is changed on them.
 
 ```sql
 select c.name as vendor,
@@ -173,6 +210,8 @@ where i.sync_enabled
 group by c.name
 order by c.name;
 ```
+
+**If the Alywillow row shows `sync_on` or `linked` above 0, STOP and ask your developer.** The rollout assumes Alywillow starts with no Shopify links and sync off. Left-over flags from the old import would make those items count as synced the moment the migrations run, and the "Rollout" section would mark Preview, Link and Pilot as done without the setup recovery point or the count adoption.
 
 **1c. Old Shopify settings rows.**
 
@@ -208,11 +247,16 @@ Confirm: 1a returns no rows; you understand every row from 1b to 1e.
 ```bash
 export SUPABASE_DB_URL='postgresql://postgres:<DB-PASSWORD>@db.<PROJECT-REF>.supabase.co:5432/postgres?sslmode=require'
 npm run backup:db
+unset SUPABASE_DB_URL
 ```
+
+The `unset` removes the password from this terminal session. If the direct address does not connect (some networks cannot reach it), use the Session pooler connection string from the dashboard's Connect page instead. Do not leave the password in your shell history: clear it afterwards.
 
 `npm run backup:db` runs `scripts/backup-supabase-local.sh`. It needs `SUPABASE_DB_URL` (it stops with an error if unset) and either `pg_dump` or the Supabase command line. It writes a new folder `backups/supabase/<date-time>/` containing `roles.sql`, `schema.sql`, `data.sql` and `backup-meta.txt`, and deletes backup folders older than 14 days. The `backups/` folder is ignored by git. It holds all customer data: keep it private.
 
 Confirm: the folder exists and `data.sql` is not empty (`ls -lh backups/supabase/*/data.sql`).
+
+Restoring a backup is a developer job, and it has not been rehearsed for this project. The files are plain SQL (`roles.sql`, `schema.sql`, then `data.sql`) that a developer loads with `psql` into an empty database. Supabase also keeps its own daily backups of a hosted project; ask your developer which are enabled before you rely on either.
 
 #### Release step 3. Migrations (before the functions)
 
@@ -233,8 +277,9 @@ It applies these files, in this order (all under `supabase/migrations`):
 7. `20261210125000_shopify_sync_cron.sql` : the scheduling function (it will report "skipped" for now, see step 6)
 8. `20261210126000_synced_items_sell_below_zero.sql` : synced items can be sold when the count shows zero
 9. `20261210127000_shopify_admin_page_support.sql` : recovery point list, stuck-change list, `sync_log` lock-down
+10. `20261210128000_shopify_sync_settings_from_vault.sql` : reads the project address and the cron secret from Supabase Vault (release step 6)
 
-Review what `supabase db push` lists before you confirm.
+`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these ten files and nothing else. If it lists any other file, or fewer than ten new ones, answer no and ask your developer.
 
 Confirm: it finishes without an error. In the SQL editor, `select count(*) from shopify_outbox;` returns 0 and `select count(*) from shopify_config where is_active;` returns 0. If it stops with the duplicate-links message, go back to step 1a.
 
@@ -293,60 +338,80 @@ Confirm: `supabase functions list` shows all eight as updated just now.
 
 #### Release step 6. Scheduling
 
-The migration in step 3 created the scheduling function but could not schedule anything yet because two database settings were missing. Set them now.
+The migrations in step 3 created the scheduling function but could not schedule anything yet, because two values were not stored: the project address and the cron secret. The sync finds both through `public.shopify_sync_setting`, which looks first in **Supabase Vault** (the encrypted store for secrets in the dashboard, under Integrations, Vault) and then in the older database settings `app.settings.supabase_url` and `app.settings.shopify_sync_cron_secret`.
 
-The two settings (names exactly as `20261210125000_shopify_sync_cron.sql` reads them):
+Use Vault. The older route, `alter database postgres set "app.settings...."`, is very likely refused for the database role you get in the hosted project's SQL editor (it has not been tried there; the local copy, on the same Postgres version, answers permission denied to set parameter). It is mentioned here only in case your project already has those settings.
 
-| Setting | Value |
-|---------|-------|
-| `app.settings.supabase_url` | The project's address, `https://<PROJECT-REF>.supabase.co`, **without** a trailing slash |
-| `app.settings.shopify_sync_cron_secret` | The same value as the `SHOPIFY_SYNC_CRON_SECRET` secret from step 4. If the two differ the jobs are refused with an unauthorized error. |
+The two Vault secrets:
 
-`app.settings.supabase_url` may already be set (the weekly schedule e-mail job uses the same one). Check without showing it, in a **new** SQL editor tab (settings are read when the session starts):
+| Vault secret name | Value |
+|-------------------|-------|
+| `shopify_sync_supabase_url` | The project's address, `https://<PROJECT-REF>.supabase.co`, **without** a trailing slash |
+| `shopify_sync_cron_secret` | The same value as the `SHOPIFY_SYNC_CRON_SECRET` secret from step 4. If the two differ the jobs are refused with an unauthorized error. |
 
-```sql
-select current_setting('app.settings.supabase_url', true) is not null as url_set,
-       current_setting('app.settings.shopify_sync_cron_secret', true) is not null as secret_set;
-```
+1. Check first whether the values are already stored (this shows only true or false, never the values). Run it in the SQL editor:
 
-If either is false, set it. The repository does not record how the older `app.settings.employee_schedule_cron_secret` was set, so this is the standard Supabase way and has not been run against this project:
+   ```sql
+   select public.shopify_sync_setting('supabase_url') is not null as url_set,
+          public.shopify_sync_setting('shopify_sync_cron_secret') is not null as secret_set;
+   ```
 
-```sql
-alter database postgres set "app.settings.supabase_url" = 'https://<PROJECT-REF>.supabase.co';
-alter database postgres set "app.settings.shopify_sync_cron_secret" = '<RANDOM-VALUE>';
-```
+   `url_set` may already be true (the weekly schedule e-mail job uses the same address as an older setting). Store whichever value is false.
+2. Store the missing values, one statement at a time. Replace the placeholders:
 
-Open a new SQL editor tab and run the check above again. Both must be true.
+   ```sql
+   select vault.create_secret('https://<PROJECT-REF>.supabase.co', 'shopify_sync_supabase_url');
+   ```
 
-Now schedule the jobs:
+   ```sql
+   select vault.create_secret('<RANDOM-VALUE>', 'shopify_sync_cron_secret');
+   ```
 
-```sql
-select public.shopify_sync_schedule_jobs();
-```
+   Each returns an id. If it answers that the name already exists, the value is stored: to replace it, run the following (the second value is the new one) and, for the cron secret, set `SHOPIFY_SYNC_CRON_SECRET` to the same new value:
 
-It returns `scheduled`, or `skipped: <why>`. The reasons are "pg_cron extension not installed", "pg_net extension not installed", or "missing app.settings.supabase_url or app.settings.shopify_sync_cron_secret". If it says skipped, fix the cause (enable the extension in Database, Extensions; or set the missing setting) and run it again. It is safe to run again; it unschedules then schedules.
+   ```sql
+   select vault.update_secret(id, '<NEW-VALUE>') from vault.secrets where name = 'shopify_sync_cron_secret';
+   ```
 
-Confirm:
+   Never run `select * from vault.decrypted_secrets`: it shows the values on screen. If the `vault` schema does not exist, enable Supabase Vault in Database, Extensions, then try again.
+3. Run the check in step 1 again. Both must now be true. If it errors or still shows false, do not go on.
+4. Schedule the jobs:
 
-```sql
-select jobname, schedule from cron.job order by jobname;
-```
+   ```sql
+   select public.shopify_sync_schedule_jobs();
+   ```
 
-You must see two new rows: `shopify-sync-worker` with `* * * * *` (every minute) and `shopify-reconcile` with `*/15 * * * *` (every 15 minutes). Other rows (such as the weekly schedule e-mail) are normal.
+   It returns `scheduled`, or `skipped: <why>`. The reasons are "pg_cron extension not installed", "pg_net extension not installed", or "missing the project URL or the cron secret". If it says skipped, fix the cause (enable the extension in Database, Extensions; or store the missing value) and run it again. It is safe to run again; it unschedules then schedules.
+5. Confirm both jobs exist:
 
-A minute or two later, check the jobs ran and Shopify-side functions answered (not yet run on the hosted project; see section 9):
+   ```sql
+   select jobname, schedule from cron.job order by jobname;
+   ```
 
-```sql
-select status, return_message from cron.job_run_details order by start_time desc limit 6;
-```
+   You must see two new rows: `shopify-sync-worker` with `* * * * *` (every minute) and `shopify-reconcile` with `*/15 * * * *` (every 15 minutes). Other rows (such as the weekly schedule e-mail) are normal.
 
-```sql
-select status_code, created from net._http_response order by created desc limit 6;
-```
+**STOP.** If step 4 did not answer `scheduled`, or step 5 does not show both jobs, do not connect the store (stage 1). Without the jobs, nothing retries a failed change and the 15-minute check never runs, yet the page can still show sync as running.
 
-Status code 200 is good. 401 means the cron secret in the database setting and the function secret differ. With no store connected yet the worker answers 200 and does nothing.
+6. Prove the jobs run. Within about 2 minutes of scheduling:
 
-The secret is not copied into the job. The job reads the setting each time it runs, so changing the setting takes effect without scheduling again.
+   ```sql
+   select j.jobname, d.status, d.return_message, d.start_time
+   from cron.job_run_details d
+   join cron.job j on j.jobid = d.jobid
+   where j.jobname like 'shopify-%'
+   order by d.start_time desc
+   limit 6;
+   ```
+
+   The worker row (`shopify-sync-worker`) must show `succeeded`. That proves the database sent the call. It does not prove the function accepted it: the function's answer is here (not yet run on the hosted project; see section 9):
+
+   ```sql
+   select status_code, created from net._http_response order by created desc limit 6;
+   ```
+
+   Status code 200 is good. 401 means the cron secret stored in Vault and the function secret differ. With no store connected yet the worker answers 200 and does nothing. The check (`shopify-reconcile`) only runs every 15 minutes, so its row may take that long to appear.
+
+The secret is not copied into the job. The job reads the stored value each time it runs, so replacing the Vault secret takes effect without scheduling again.
 
 #### Release step 7. Every register on the new version
 
@@ -357,7 +422,7 @@ How to check each register:
 - **Desktop app (installed build):** it updates itself. In the app menu choose File, "Check for Updates" (shortcut Ctrl+Shift+U, Cmd+Shift+U on a Mac). It says "You are running the latest version of RavenPOS." or offers the new version and asks you to restart. After restarting, see the version number below.
 - **Desktop app (portable build):** it does **not** update itself. Replace the program by hand.
 - **Browser register:** reload the page (hold Shift while reloading).
-- **The version number a register is running:** in the sidebar open "What's new". The heading shows "Version" and the number of the build in use. It must be the release version for this feature: `<RELEASE-VERSION>`.
+- **The version number a register is running:** in the sidebar open "What's new". The heading shows "Version" and the number of the **newest release note** in that build. That is the build's version only if the release added its note. It must show the release version for this feature: `<RELEASE-VERSION>`. If the release has no note, this check proves nothing: ask your developer how to check each register another way.
 
 (There is no Help or About menu in the desktop app. The "What's new" panel is the only place the number is shown.)
 
@@ -378,7 +443,7 @@ Alywillow, not Ravenlia, must own the Shopify app. The sync uses a login method 
 3. Release that version of the app and install it on Alywillow's store.
 4. Hand over the **client id** and **client secret** from the app's settings. Send them privately; they never go in this document.
 
-What those scopes **cannot** do: they cannot create, edit or delete products, variants, prices, images or collections (that needs a product-write permission, which is not granted). With the code's own fixed list of operations this is hard limit 1.
+What those scopes **cannot** do: they cannot create, edit or delete products, variants, prices, images or collections (that needs a product-write permission, which is not granted). What the scopes alone **do not** stop: `write_inventory` also allows setting a count to a total, switching stock off at a location and editing an inventory item's fields (tracking, cost). Only RavenPOS's own fixed list of operations (`client.ts` and its test `tests/shopify/allowList.test.ts`) keeps the sync from doing those. Together they are hard limit 1.
 
 The code refuses to run with the wrong scopes. On every run the worker and the check read the app's permissions. If there is any permission beyond the four, or one of the four is missing, nothing is sent or applied, sync is paused with the reason "Unexpected Shopify permissions", an alert "Shopify access needs attention" appears on the page and an e-mail is sent. In stage 1 the same problem shows as a notice "Shopify has not given RavenPOS the access it needs".
 
@@ -400,7 +465,7 @@ Check before moving on: "Status" shows "Paused" with the store and location you 
 
 If it fails: "Look up locations" answering "Internal error" usually means a wrong client id or secret, a store name typo, or an app that is not installed on that store. The reason is in Supabase, Edge Functions, `shopify-sync-admin`, Logs.
 
-Undo: save again with other values. Once any item has sync on, changing the store or location is refused ("Pause and roll back item sync before changing the store or location"). There is no disconnect button.
+Undo: before stage 4, save again with other values. Once any item has sync on, changing the store or location is refused ("Pause and roll back item sync before changing the store or location"). **After stage 4, restore the setup recovery point (section 5) before changing the store or location.** The page would let you save a new store or location while items are linked but have sync off, yet those links would still point at the old store and the page offers no way to link again. There is no disconnect button.
 
 ### Stage 2. "Preview the link"
 
@@ -413,7 +478,7 @@ The groups it shows:
 | Group | Meaning | What happens later |
 |-------|---------|--------------------|
 | Matched | One RavenPOS item and one Shopify variant, tracked | These get linked in stage 4 |
-| Only in RavenPOS | No Shopify variant found, or the SKU is blank or a placeholder | Left alone, unsynced, keep their current count |
+| Only in RavenPOS | No Shopify variant found, or the SKU is blank or a placeholder, or the same SKU is on two RavenPOS items | Left alone, unsynced, keep their current count |
 | Only in Shopify | No RavenPOS item found, including blank barcodes and `REMOVE` | Ignored. This feature creates no items. |
 | Duplicate barcodes | Several Shopify variants share a barcode | Never linked automatically |
 | Not tracked in Shopify | Shopify does not track inventory, or has no count at the chosen location | Not linked |
@@ -458,6 +523,8 @@ Before it does anything it makes sure Shopify has the inventory-changed notifica
 
 **What it means that Shopify's count becomes the starting RavenPOS count.** The count RavenPOS held before is overwritten. An item that RavenPOS shows as 100 and Shopify shows as 7 becomes 7. The old number survives only in the recovery point. That is the point of the sync, but check it: stage 2's report showed both counts side by side. Choose pilot items whose Shopify count you trust, that are physically in the shop, and that are cheap to sell once for the test.
 
+The first enable creates the notification subscription, so expect one alert "The Shopify notification connection was set up again" and one e-mail about it. That is normal, once.
+
 Because sync is still paused, nothing is sent or received yet.
 
 Items that are skipped appear under "Not enabled" with a reason:
@@ -480,15 +547,15 @@ What changes: those items' count, `sync_enabled`, and the link bookkeeping.
 
 Check: the result says "Sync turned on for" followed by how many of how many items, and shows the recovery point id. "Items with sync on" in "Status" shows N. "Rollout" tells you to resume next.
 
-Undo: pause and restore the recovery point labelled "Saved automatically before enabling items" (section 5). There is no per-item off switch.
+Undo: pause and restore the recovery point this enable made (section 5). Write down the "Recovery point" id the result shows. If you pressed "Continue enabling", or enabled more than once, **each press made its own recovery point with the same label** (they differ only by time), and each point covers all of Alywillow's items. To undo the whole pilot, restore the **oldest** one: the one shown after your first press. There is no per-item off switch.
 
 ### Stage 6. "Resume sync"
 
 Sync does nothing while paused. This stage starts it.
 
 1. In "Status" press "Resume sync" (it scrolls to the "Resume sync" section), or use the "Go to Resume sync" button in "Rollout".
-2. Press "Preview corrections". It reads Shopify and lists every synced item that would change, for example RavenPOS 7, Shopify 9. Nothing is applied. It says how many linked items were checked, how many "would be brought in line with Shopify", and how many differ from the RavenPOS count today.
-3. Read the list. After enabling a pilot there should be few or none.
+2. Press "Preview corrections". It reads Shopify and lists every synced item that would change, for example RavenPOS 7, Shopify 9. Nothing is applied. It says how many items it lists, how many "would be brought in line with Shopify", and how many differ from the RavenPOS count today. (The first number is the length of the list below it, not a count of everything checked. With nothing to correct the page says "No items with sync on were found." That is normal.)
+3. Read the list. After enabling a pilot there should be few or none. **A long list, or large differences (for example RavenPOS 100, Shopify 3 on many items), is a reason to stop, not to press Apply.** It usually means the wrong location or store, or a mass edit in Shopify. Pause, look in Shopify, and ask your developer.
 4. Press "Apply and resume" and confirm "Apply corrections and resume".
 5. The result reads like: 5 corrections applied, 0 skipped, 0 failed. "Sync is running again." Sync only resumes when none failed. If any failed, sync stays paused; press "Preview corrections" again.
 
@@ -527,7 +594,7 @@ What changes: those items' counts become Shopify's, and sync turns on. This can 
 
 Check: "Items with sync on" equals "Items linked". Watch "Status", "Alerts" and "Queue" for a day. If a scheduled check finds more than 25 items to correct, sync pauses itself (section 7).
 
-Undo: pause and restore the recovery point from before this stage.
+Undo: pause and restore the **oldest** recovery point made during this stage: the one shown after your first press of "Enable the rest". Every round (and every "Continue enabling") makes its own point with the same label "Saved automatically before enabling items", differing only by time. Each point covers all of Alywillow's items, so restoring a later one only undoes the later rounds. Write the first id down when you see it.
 
 Items that never matched (Only in RavenPOS, duplicates, untracked) stay unsynced, with their old counts. Fix them in Shopify and run stages 2 to 5 for them again.
 
@@ -566,7 +633,7 @@ Use this to take back a batch of what the sync sent. Section "Undo", part "Rever
 3. Read the two summary lines:
    - **Items with sync on:** the reversal changes Shopify, and RavenPOS follows Shopify's new count, so **both** counts move.
    - **Items with sync off:** only Shopify changes. The RavenPOS count is kept.
-4. Press the button that starts "Reverse" (it ends with the number of changes) and confirm "Reverse changes". Each one is queued as the opposite change.
+4. Press the button that reads Reverse, the number of changes, then changes, and confirm "Reverse changes". Each one is queued as the opposite change.
 5. The reversals are sent like any change, so sync must be running. If it is paused they wait and go on resume.
 6. The page says how many reversals were queued. If some could not be queued, things changed since your preview; preview again.
 
@@ -574,15 +641,24 @@ Only the changes in your preview are reversed (each at most once). Nothing is de
 
 ### Restore a recovery point
 
-Goes back to a saved state: counts, Shopify links and the sync flag of Alywillow's items. Use it to undo stage 4, 5 or 7. Section "Undo", part "Restore a recovery point".
+Goes back to a saved state: counts, Shopify links and the sync flag of Alywillow's items. Use it to undo stage 4, 5 or 7. Section "Undo", part "Restore a recovery point". **Read What a restore changes below before you press it: it is not a gentle undo.**
 
 The kinds of recovery point, as the list calls them:
 
 | Kind | Label | Made by |
 |------|-------|---------|
 | setup | "Saved from the setup steps" | Stage 3 |
-| before enabling | "Saved automatically before enabling items" | Every enable (stages 5 and 7) |
+| before enabling | "Saved automatically before enabling items" | Every press of an enable button (stages 5 and 7), one point each |
 | before a restore | "Saved automatically before a restore" | Every restore |
+
+Which one to restore:
+
+| To undo | Restore |
+|---------|---------|
+| Stage 4 (links) | The setup point from stage 3 |
+| Stage 5 (the pilot) | The point made by your first enable. If there are several, the oldest of them |
+| Stage 7 | The oldest point made during stage 7 (see stage 7). A later point only undoes the later rounds |
+| A restore you regret | The point "Saved automatically before a restore" that the restore result named |
 
 Steps:
 
@@ -590,24 +666,49 @@ Steps:
 2. **Wait at least 2 minutes** so a change in the middle of being sent can finish. The restore button stays disabled until then.
 3. Choose the "Recovery point".
 4. Decide about the tick box "Also discard changes that have not reached Shopify yet (made since the recovery point)":
-   - **Not ticked (default):** changes made since the point that Shopify has not received are kept and will be sent on resume. Their amount is added to the restored count.
+   - **Not ticked (default):** a change made since the point that Shopify has not received, and that the point did not list, is kept. What happens to it depends on the item (see the table below).
    - **Ticked:** those unsent changes are discarded.
-   - Either way, a change that was discarded **after** the point, and that the point lists, is **brought back** and will be sent on resume.
+   - Either way, a change that the point listed and that was discarded **since** is **brought back**, in the state the point recorded (a change that was being sent at the time comes back as waiting).
 5. Press "Restore this recovery point". Type the word RESTORE in capital letters and press "Restore".
-6. The result says how many items were restored and says "To undo this restore" and gives an id. That id is the point saved just before the restore; restoring it undoes the restore. **Sync stays paused.**
+6. The result says how many items were restored and says "To undo this restore" and gives an id. That id is the point saved just before the restore; restoring it undoes the restore. **Sync stays paused.** Before you resume, run "Preview corrections" and read the list: after a restore, counts often differ from Shopify's.
 
-What a restore does and does not do:
+#### What a restore changes
 
-- It changes only Alywillow's items and only what the point recorded. It never touches another vendor.
-- It **never writes to Shopify.** Shopify keeps its current counts.
-- Restored items go back to the **count in the point** plus any unsent changes you kept. A sale or delivery that was already delivered to Shopify after the point is **not** re-applied to RavenPOS. After restoring a setup point, expect the old RavenPOS numbers (many were placeholders at 100).
-- Items that go back to sync off keep a queue of changes that will never be sent. They show as "Stuck" (section 6).
+- It changes only Alywillow's items and never another vendor's. It **never writes to Shopify**: Shopify keeps its current counts.
+- It compares every Alywillow item with the point and touches an item **only** if its Shopify links or sync flag differ from the point, or a change the point listed has since been discarded, or the item has an unsent change that the point did not list. Every other item is left exactly as it is, count included.
+- A touched item gets its Shopify links, sync flag and remembered Shopify count back as in the point.
+- A touched item's **count**: if its sync flag is off now and was off in the point, the count is left alone. Otherwise the count becomes the count in the point **plus** the unsent changes that were kept. Changes that were already delivered to Shopify after the point are **not** added back. So an item that had sync on, with months of sales since the point, goes back to its old count. After restoring a setup point, items that had sync on go back to their pre-rollout numbers (many were placeholders at 100). Items that never had sync on keep their count.
 
-**Important, after "Resend".** If you used "Resend" on a change (section 6), the original is discarded and a new copy is queued. Restoring a point that listed the original brings the original back as well, and then the same sale would be sent **twice**. So after a "Resend", either restore **with the discard tick box ticked**, or first discard one of the pair in the "Queue".
+What happens to the changes that were kept or brought back:
+
+| The item, in the recovery point | Waiting changes | Failed or needs-review changes |
+|---------------------------------|-----------------|--------------------------------|
+| Sync on | Sent when you resume | Back in the "Queue" for you to decide |
+| Sync off (every item in a setup point; items not yet enabled in a before-enabling point) | **Never sent.** They show as "Stuck" (section 6) | Never sent (they stay in the queue) |
+
+For an item that goes back to sync off, the kept changes are still **added to its restored count**, but Shopify never learns of them. If they were real sales, change Shopify's count by hand. (A change made with "Reverse changes already sent to Shopify" is the exception: it is still sent.)
+
+**Important, after "Resend".** If you used "Resend" on a change (section 6), the original is discarded and a new copy is queued. Restoring a point taken **before** the Resend brings the original back, in the state the point recorded. The tick box does **not** prevent this: it only discards unsent changes the point did not list, so it cannot discard the returned original (the point listed it), and it cannot touch the copy once that has been delivered (a copy is normally delivered within a minute). If the original comes back as waiting and the item has sync on, it is sent when you resume: the same sale reaches Shopify twice. A waiting change is not shown in the "Queue", so the page cannot discard it.
+
+So after such a restore, **do not resume** until the original is dealt with. In the SQL editor, list the unsent changes, then discard the original by its id (only a waiting, failed or needs-review change can be discarded this way):
+
+```sql
+select o.id, i.sku, o.delta, o.status, o.created_at
+from public.shopify_outbox o
+join public.items i on i.id = o.item_id
+where o.status in ('pending', 'failed', 'needs_review')
+order by o.created_at;
+```
+
+```sql
+select public.void_shopify_outbox('<ORIGINAL-CHANGE-ID>'::uuid);
+```
+
+If you resumed before noticing, the sale was sent twice: use "Reverse changes already sent to Shopify" on that range.
 
 ### If the page is not available: SQL in the Supabase SQL editor
 
-Use these only if the "Shopify sync" page cannot be used ("Could not reach the sync service", section 7). Run them in the production project's SQL editor. The editor runs as the database owner, which is allowed to call these functions. If you get a permission-denied error for the function, run `set role service_role;` first (not tried on the hosted project).
+Use these only if the "Shopify sync" page cannot be used ("Could not reach the sync service", section 7). Run them in the production project's SQL editor. The editor runs as the database owner, which is allowed to call these functions. If you get a permission-denied error for the function, run `set role service_role;` first (not tried on the hosted project). Afterwards open a new SQL editor tab (or run `reset role;`) before running anything that schedules jobs, because the scheduling function is for the database owner only.
 
 **Emergency stop: pause.** This is what actually stops sending, applying and the scheduled check.
 
@@ -659,7 +760,16 @@ It returns `restored`, `unvoided`, `voided` and `pre_restore_batch_id` (restore 
 
 ### What removing the integration does not do
 
-Nothing in this system deletes or edits a Shopify product, now or ever. Pausing, restoring, discarding, deleting the secrets, unscheduling the jobs, uninstalling the app in Shopify: none of it removes or changes anything in Alywillow's catalog or in any RavenPOS item. Shopify keeps its counts. RavenPOS keeps its records (the queue and the recovery points are never deleted). To stop syncing for good: pause, restore the setup recovery point (items go back to unsynced), then uninstall the app in Shopify. Check in Shopify that the notification subscription went with it.
+Nothing in this system deletes or edits a Shopify product, now or ever. Pausing, discarding a change, deleting the secrets, unscheduling the jobs and uninstalling the app in Shopify change nothing in Alywillow's catalog and nothing in any RavenPOS item. Shopify keeps its counts. RavenPOS keeps its records (the queue and the recovery points are never deleted). A **restore** is different: it changes RavenPOS counts, links and sync flags of Alywillow's items (as described above), though it never changes anything in Shopify.
+
+### Stopping syncing for good: decide, do not rush
+
+There are two ways, and they have different costs. Decide with your developer.
+
+1. **Leave sync paused.** Counts stay as they are today. But the items stay marked as synced: you still cannot type a total for them (only "Adjust by"), and every change keeps queuing for a Shopify that never receives it. Fine for a few days, not a way of life.
+2. **Restore the setup recovery point.** Items go back to unsynced, with no Shopify links. But every item that had sync on goes back to its **pre-rollout count** (months old; many were placeholders at 100), and the sales since then are not re-applied. Stuck changes remain in the queue (section 6). Expect to recount.
+
+After either, uninstall the app in Shopify and check there that the notification subscription went with it.
 
 ---
 
@@ -708,17 +818,19 @@ A "Stuck" change is a queued change the server will never send. The row says why
 
 ## 7. Troubleshooting
 
-Alerts appear in "Alerts" (newest first). "Acknowledge" only marks one as seen; it does not fix anything or resume sync. "Acknowledge all" does the same for all. An e-mail goes to `SHOPIFY_SYNC_ALERT_EMAIL` with the subject `RavenPOS Shopify sync: <kind>`, at most one per kind per hour while the last one is unacknowledged.
+Alerts appear in "Alerts" (newest first). "Acknowledge" only marks one as seen; it does not fix anything or resume sync. "Acknowledge all" does the same for all. An e-mail goes to `SHOPIFY_SYNC_ALERT_EMAIL` with the subject `RavenPOS Shopify sync: <kind>`, at most one per kind per hour while the last one is unacknowledged. The exception is "Sync was paused": its e-mail is sent every time.
 
 | Alert (page text) | Kind | What raises it | What to do |
 |-------------------|------|----------------|------------|
 | "Sync was paused" | `sync_paused` | Someone pressed Pause; a restore ran; the connection was saved while running; the circuit breaker tripped; or Shopify's permissions were wrong. The reason is shown. | Read the reason, fix the cause, then resume with a preview (stage 6). |
-| "A change could not be delivered to Shopify" | `outbox_failed` | A change was refused five times or its 12 hours ran out, or a run hit errors | Open "Queue". Retry or discard. If it repeats, read the reason shown. |
-| "A change needs your review" | `outbox_needs_review` | A change's outcome is unknown after 12 hours, Shopify reported a key problem, or Shopify received a change RavenPOS had since cancelled | Section 6: check the item's inventory history in Shopify, then "Mark delivered" or "Resend". |
-| "The Shopify notification connection was set up again" | `webhook_recreated` | The check or an enable found the subscription missing and created it. Shopify removes a subscription after repeated failures to deliver. | Check "Last change received from Shopify" moves again. Shopify changes made while it was missing are corrected by the 15-minute check. Work out why Shopify could not deliver (was `shopify-webhook` down?). |
+| "A change could not be delivered to Shopify" | `outbox_failed` | A run of the worker found a change Shopify refused five times, or a run hit errors. **A change whose 12 hours simply ran out does not raise this alert or an e-mail**: the database moves it to Failed on its own, quietly. | Open "Queue". Retry or discard. If it repeats, read the reason shown. |
+| "A change needs your review" | `outbox_needs_review` | Shopify reported a key problem, or Shopify received a change RavenPOS had since cancelled. **A change whose outcome is unknown after 12 hours also becomes Needs review, but quietly, with no alert and no e-mail.** | Section 6: check the item's inventory history in Shopify, then "Mark delivered" or "Resend". |
+| "The Shopify notification connection was set up again" | `webhook_recreated` | The check or an enable found the subscription missing and created it. **The first pilot enable always raises this once, with an e-mail: that is normal.** Shopify removes a subscription after repeated failures to deliver. | Check "Last change received from Shopify" moves again. Shopify changes made while it was missing are corrected by the 15-minute check. Work out why Shopify could not deliver (was `shopify-webhook` down?). |
 | "Shopify access needs attention" | `scope_check_failed` | The app's permissions are not exactly the four allowed ones. Sync pauses with the reason "Unexpected Shopify permissions". | In Alywillow's Dev Dashboard set the scopes to exactly the four, release the version, and reinstall or approve it. Then resume. The alert's message lists the unexpected and the missing scopes. |
 | "Linked products were not found in Shopify" | `variant_missing` | A check found linked items that Shopify has no count for: the variant was deleted, is no longer tracked, or is not stocked at the chosen location. The page shows how many. | Nothing is unlinked or deleted and these items are left uncorrected. Look at them in Shopify and fix there. |
 | "Checking counts against Shopify failed" | `reconcile_failed` | A check could not do its job: Shopify returned no products although items are linked; every linked item looked missing ("Check the configured Shopify location", usually the wrong location or store); a correction failed; or the notification check failed | Read the detail. For the wrong location, check the store and location in "Status". Then "Refresh" and try a preview. |
+
+**Look at "Changes that need attention" in "Status" every day.** Failed and Needs-review changes can appear without any e-mail. During a Shopify outage, changes can turn Failed or Needs review with no alert, and a scheduled check that cannot read Shopify raises no alert either. The page's counters and the 45-minute warning below are how you find out.
 
 ### The circuit breaker
 
@@ -765,6 +877,7 @@ This section is here to protect you. Read it.
 
 - **The four Shopify functions (`shopify-sync-worker`, `shopify-webhook`, `shopify-reconcile`, `shopify-sync-admin`) were only type-checked.** Their logic (in `_shared/shopifySync`) is tested under Vitest with a pretend Shopify, and the database functions are tested with pgTAP on a local copy. The Deno entry points themselves were never run, and not on the hosted project.
 - **The scheduled jobs were never run on the hosted project.** The scheduling function was tested only on a database without pg_cron.
+- **The Vault route in release step 6 was never run on the hosted project.** The helper that reads Vault was tested with pgTAP on the local copy (which has Vault). On the hosted project, `vault.create_secret`, the check query and the `cron.job_run_details` and `net._http_response` queries have not been run.
 - **E-mail delivery was never run.**
 - **No end-to-end run against a real Shopify store has happened.** Not Alywillow's, not a development store. That is why section 3 comes first.
 
