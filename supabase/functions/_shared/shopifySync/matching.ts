@@ -81,7 +81,7 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
         }
         consumed.add(item.id);
         const variant = vs[0];
-        if (!variant.tracked || variant.available === null) untracked.push({ item, variant });
+        if (!variant.tracked || variant.available == null) untracked.push({ item, variant });
         else matched.push({ item, variant });
     }
 
@@ -123,7 +123,7 @@ function csvLine(
         csvText(variant?.barcode ?? ''),
         csvText(item ? item.name : (variant?.title ?? '')),
         item ? String(item.quantity) : '',
-        variant && variant.available !== null ? String(variant.available) : '',
+        variant && variant.available != null ? String(variant.available) : '',
     ].join(',');
 }
 

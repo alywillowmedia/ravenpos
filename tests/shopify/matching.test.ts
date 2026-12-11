@@ -254,3 +254,19 @@ describe('linkPreviewCsv', () => {
         expect(linkPreviewCsv(p).split('\n')[1]).toBe('untracked,A,A,Item 1,3,');
     });
 });
+
+describe('a missing available count (undefined, not only null) is treated as no count', () => {
+    // Shopify can omit the field entirely; a strict === null check treated undefined as a count.
+    const missing = () => variant('u1', 'A', { available: undefined as unknown as null });
+
+    it('the pair goes to untracked, never matched', () => {
+        const p = buildLinkPreview([item('1', 'A')], [missing()]);
+        expect(p.matched).toEqual([]);
+        expect(p.untracked.map((u) => u.variant.variantId)).toEqual(['u1']);
+    });
+
+    it('the CSV leaves shopify_available empty instead of writing "undefined"', () => {
+        const p = { matched: [{ item: item('1', 'A'), variant: missing() }], ravenOnly: [], shopifyOnly: [], duplicateBarcodes: [], untracked: [] };
+        expect(linkPreviewCsv(p).split('\n')[1]).toBe('matched,A,A,Item 1,3,');
+    });
+});
