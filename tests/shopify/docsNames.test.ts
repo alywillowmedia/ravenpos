@@ -524,6 +524,11 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
                 expect(helper.includes(`'${name}'`), `${name} read by shopify_sync_setting`).toBe(true);
                 expect(DOC.includes(`'${name}'`), `${name} stored in the runbook`).toBe(true);
             }
+            // Every vault.create_secret(value, name) in the runbook stores under one of the two names the helper reads, and both are stored.
+            const stored = [...fences.join('\n').matchAll(/vault\.create_secret\(\s*'[^']*'\s*,\s*'([^']*)'\s*\)/g)].map((m) => m[1]);
+            expect(stored.sort()).toEqual(['shopify_sync_cron_secret', 'shopify_sync_supabase_url']);
+            const updated = [...fences.join('\n').matchAll(/vault\.update_secret\([^)]*\)[^;]*where name = '([^']*)'/g)].map((m) => m[1]);
+            for (const name of updated) expect(['shopify_sync_cron_secret', 'shopify_sync_supabase_url']).toContain(name);
         });
     });
 });

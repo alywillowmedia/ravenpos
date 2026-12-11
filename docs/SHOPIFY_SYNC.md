@@ -141,7 +141,7 @@ What the dry run exercises:
 | The Shopify API field names listed in section 9 | **Yes. This is the main point of the dry run.** |
 | Release step 7 (every register on the new version) | No (only the real registers) |
 | Real barcodes, real counts, real volume (about 569 Alywillow items in the July backup) | No |
-| Production-specific settings (the production database settings in release step 6) | No |
+| Production-specific settings (the production Vault values in release step 6) | No |
 
 Do not go on to the real store until every item on the pilot checklist in section 9 has been seen working.
 
@@ -256,11 +256,13 @@ The `unset` removes the password from this terminal session. If the direct addre
 
 Confirm: the folder exists and `data.sql` is not empty (`ls -lh backups/supabase/*/data.sql`).
 
-Restoring a backup is a developer job, and it has not been rehearsed for this project. The files are plain SQL (`roles.sql`, `schema.sql`, then `data.sql`) that a developer loads with `psql` into an empty database. Supabase also keeps its own daily backups of a hosted project; ask your developer which are enabled before you rely on either.
+Restoring a backup is a developer job, and it has not been rehearsed for this project. **The backup holds no permissions** (the script dumps with `--no-privileges`): after loading it, the developer must re-apply the GRANT and REVOKE statements from the migrations, or every function (including `shopify_sync_setting` and the sync's database functions) is callable by anyone. The files are plain SQL (`roles.sql`, `schema.sql`, then `data.sql`) that a developer loads with `psql` into an empty database. Supabase also keeps its own daily backups of a hosted project; ask your developer which are enabled before you rely on either.
 
 #### Release step 3. Migrations (before the functions)
 
 The new functions read columns and call functions that the migrations create. Deploying them first would make them fail.
+
+Run `supabase projects list`. The marker must be on the project you mean (the test project during the dry run, production for the real release). If it is not, stop.
 
 ```bash
 supabase db push
@@ -303,6 +305,8 @@ Make a long random value for the cron secret (keep it; you need the same value i
 openssl rand -hex 32
 ```
 
+Run `supabase projects list`. The marker must be on the project you mean (the test project during the dry run, production for the real release). If it is not, stop.
+
 Then set the secrets. Replace the placeholders. Never paste the real values into this document, a chat or a ticket.
 
 ```bash
@@ -318,6 +322,8 @@ Confirm: `supabase secrets list` shows the names above (it shows names and finge
 #### Release step 5. Deploy the functions
 
 Eight functions: the four new ones and the four retired stubs. Their `verify_jwt` settings are in `supabase/config.toml`; all eight are `false`. That is deliberate: the worker, the check and the admin function check the caller themselves (cron secret or an admin login), and the webhook is checked by Shopify's signature.
+
+Run `supabase projects list`. The marker must be on the project you mean (the test project during the dry run, production for the real release). If it is not, stop.
 
 ```bash
 supabase functions deploy shopify-sync-worker
@@ -339,6 +345,8 @@ Confirm: `supabase functions list` shows all eight as updated just now.
 #### Release step 6. Scheduling
 
 The migrations in step 3 created the scheduling function but could not schedule anything yet, because two values were not stored: the project address and the cron secret. The sync finds both through `public.shopify_sync_setting`, which looks first in **Supabase Vault** (the encrypted store for secrets in the dashboard, under Integrations, Vault) and then in the older database settings `app.settings.supabase_url` and `app.settings.shopify_sync_cron_secret`.
+
+Open the **SQL editor of the project you mean** (the test project during the dry run, production for the real release) before running any SQL in this step.
 
 Use Vault. The older route, `alter database postgres set "app.settings...."`, is very likely refused for the database role you get in the hosted project's SQL editor (it has not been tried there; the local copy, on the same Postgres version, answers permission denied to set parameter). It is mentioned here only in case your project already has those settings.
 
@@ -372,6 +380,8 @@ The two Vault secrets:
    ```sql
    select vault.update_secret(id, '<NEW-VALUE>') from vault.secrets where name = 'shopify_sync_cron_secret';
    ```
+
+   To replace the project address instead, change the name in the `where` to `shopify_sync_supabase_url`.
 
    Never run `select * from vault.decrypted_secrets`: it shows the values on screen. If the `vault` schema does not exist, enable Supabase Vault in Database, Extensions, then try again.
 3. Run the check in step 1 again. Both must now be true. If it errors or still shows false, do not go on.
@@ -409,7 +419,7 @@ The two Vault secrets:
    select status_code, created from net._http_response order by created desc limit 6;
    ```
 
-   Status code 200 is good. 401 means the cron secret stored in Vault and the function secret differ. With no store connected yet the worker answers 200 and does nothing. The check (`shopify-reconcile`) only runs every 15 minutes, so its row may take that long to appear.
+   Look only at the newest rows after the worker's start time: the table also holds answers to other calls (the kick on each queued change, other jobs). Status code 200 is good. 401 means the cron secret stored in Vault and the function secret differ. With no store connected yet the worker answers 200 and does nothing. The check (`shopify-reconcile`) only runs every 15 minutes, so its row may take that long to appear.
 
 The secret is not copied into the job. The job reads the stored value each time it runs, so replacing the Vault secret takes effect without scheduling again.
 
@@ -693,7 +703,10 @@ For an item that goes back to sync off, the kept changes are still **added to it
 So after such a restore, **do not resume** until the original is dealt with. In the SQL editor, list the unsent changes, then discard the original by its id (only a waiting, failed or needs-review change can be discarded this way):
 
 ```sql
-select o.id, i.sku, o.delta, o.status, o.created_at
+select o.id, i.sku, o.delta, o.status, o.reason, o.created_at,
+       exists (select 1 from public.shopify_outbox c
+               where c.item_id = o.item_id and c.reason = 'resend'
+                 and c.delta = o.delta and c.status = 'sent') as resent_copy_delivered
 from public.shopify_outbox o
 join public.items i on i.id = o.item_id
 where o.status in ('pending', 'failed', 'needs_review')
@@ -704,7 +717,11 @@ order by o.created_at;
 select public.void_shopify_outbox('<ORIGINAL-CHANGE-ID>'::uuid);
 ```
 
-If you resumed before noticing, the sale was sent twice: use "Reverse changes already sent to Shopify" on that range.
+If you resumed before noticing, the sale reached Shopify twice, so Shopify and (because RavenPOS follows Shopify's count) RavenPOS are each one unit too low. Two safe ways to fix it, and one unsafe one:
+
+- **Recommended: add the unit back in Shopify by hand** (Inventory, the item, Available plus 1). It needs no tools or developer, touches only that item, and RavenPOS then follows Shopify's new count within seconds.
+- **Exact alternative, by a developer:** queue the opposite change for just the duplicate: `select public.queue_shopify_reversal(array['<DUPLICATE-ID>'::uuid]);` (the id of the delivered Resend copy: its `reason` is `resend` and `status` is `sent`; find it with `select id, delta, status, reason, created_at from public.shopify_outbox where item_id = '<ITEM-ID>'::uuid order by created_at desc;`; it only queues a reversal for a change that was delivered, once). It is sent by the worker like any change, and RavenPOS again follows Shopify. The result is the same as the hand edit, plus a record in the queue.
+- **Do not use "Reverse changes already sent to Shopify" for this.** The page reverses **every** change sent in the date range you choose, and on resume every waiting change goes out at the same moment as the duplicate, so a range that covers the duplicate would also reverse real sales. Only use it if its preview lists nothing but that one change (the same SKU and amount); if it lists anything else, do not confirm.
 
 ### If the page is not available: SQL in the Supabase SQL editor
 
@@ -818,13 +835,13 @@ A "Stuck" change is a queued change the server will never send. The row says why
 
 ## 7. Troubleshooting
 
-Alerts appear in "Alerts" (newest first). "Acknowledge" only marks one as seen; it does not fix anything or resume sync. "Acknowledge all" does the same for all. An e-mail goes to `SHOPIFY_SYNC_ALERT_EMAIL` with the subject `RavenPOS Shopify sync: <kind>`, at most one per kind per hour while the last one is unacknowledged. The exception is "Sync was paused": its e-mail is sent every time.
+Alerts appear in "Alerts" (newest first). "Acknowledge" only marks one as seen; it does not fix anything or resume sync. "Acknowledge all" does the same for all. An e-mail goes to `SHOPIFY_SYNC_ALERT_EMAIL` with the subject `RavenPOS Shopify sync: <kind>`, at most one per kind per hour while the last one is unacknowledged. The exception is "Sync was paused": its e-mail is sent every time, except for a pause or restore run directly in the SQL editor, which sends no e-mail.
 
 | Alert (page text) | Kind | What raises it | What to do |
 |-------------------|------|----------------|------------|
 | "Sync was paused" | `sync_paused` | Someone pressed Pause; a restore ran; the connection was saved while running; the circuit breaker tripped; or Shopify's permissions were wrong. The reason is shown. | Read the reason, fix the cause, then resume with a preview (stage 6). |
-| "A change could not be delivered to Shopify" | `outbox_failed` | A run of the worker found a change Shopify refused five times, or a run hit errors. **A change whose 12 hours simply ran out does not raise this alert or an e-mail**: the database moves it to Failed on its own, quietly. | Open "Queue". Retry or discard. If it repeats, read the reason shown. |
-| "A change needs your review" | `outbox_needs_review` | Shopify reported a key problem, or Shopify received a change RavenPOS had since cancelled. **A change whose outcome is unknown after 12 hours also becomes Needs review, but quietly, with no alert and no e-mail.** | Section 6: check the item's inventory history in Shopify, then "Mark delivered" or "Resend". |
+| "A change could not be delivered to Shopify" | `outbox_failed` | A run of the worker found a change Shopify refused five times, or a run hit errors. **A change whose 12 hours simply ran out does not raise this alert or an e-mail**: the database usually moves it to Failed on its own, quietly (a send that itself fails after the 12 hours have passed does raise the alert). | Open "Queue". Retry or discard. If it repeats, read the reason shown. |
+| "A change needs your review" | `outbox_needs_review` | Shopify reported a key problem, or Shopify received a change RavenPOS had since cancelled. **A change whose outcome is unknown after 12 hours also becomes Needs review, but usually quietly, with no alert and no e-mail.** | Section 6: check the item's inventory history in Shopify, then "Mark delivered" or "Resend". |
 | "The Shopify notification connection was set up again" | `webhook_recreated` | The check or an enable found the subscription missing and created it. **The first pilot enable always raises this once, with an e-mail: that is normal.** Shopify removes a subscription after repeated failures to deliver. | Check "Last change received from Shopify" moves again. Shopify changes made while it was missing are corrected by the 15-minute check. Work out why Shopify could not deliver (was `shopify-webhook` down?). |
 | "Shopify access needs attention" | `scope_check_failed` | The app's permissions are not exactly the four allowed ones. Sync pauses with the reason "Unexpected Shopify permissions". | In Alywillow's Dev Dashboard set the scopes to exactly the four, release the version, and reinstall or approve it. Then resume. The alert's message lists the unexpected and the missing scopes. |
 | "Linked products were not found in Shopify" | `variant_missing` | A check found linked items that Shopify has no count for: the variant was deleted, is no longer tracked, or is not stocked at the chosen location. The page shows how many. | Nothing is unlinked or deleted and these items are left uncorrected. Look at them in Shopify and fix there. |
