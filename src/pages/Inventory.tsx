@@ -23,7 +23,7 @@ import { useToast } from '../contexts/ToastContext';
 import { formatCurrency } from '../lib/utils';
 import { getAppliedCompareAtPrice } from '../lib/itemPricing';
 import type { Item, ItemInput } from '../types';
-import { remainingStagedChanges, type QUANTITY_ADJUST_FIELD } from '../lib/syncedQuantity';
+import { remainingStagedChanges, type QUANTITY_ADJUST_FIELD, type QuantityAdjustment } from '../lib/syncedQuantity';
 
 function formatAddedDate(value: string): string {
     const date = new Date(value);
@@ -137,9 +137,9 @@ export function Inventory() {
         };
     }, [debouncedSearchQuery, fetchMatchingSummary, filterCategory, filterConsignor, summaryRefreshKey, view]);
 
-    const handleUpdate = async (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => {
+    const handleUpdate = async (data: Partial<ItemInput>, options?: { adjustment?: QuantityAdjustment }) => {
         if (!editItem) return { error: 'No item' };
-        const result = await updateItem(editItem.id, data, { quantityDelta: options?.quantityDelta, reason: 'manual_edit' });
+        const result = await updateItem(editItem.id, data, { adjustment: options?.adjustment, reason: 'manual_edit' });
         if (!result.error && result.note) {
             toast.warning('Count updated', result.note);
         }

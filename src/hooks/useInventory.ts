@@ -6,11 +6,16 @@ import { formatSupabaseError } from '../lib/supabaseError';
 import { limitProductTitle } from '../lib/inventoryLimits';
 import {
     SYNC_STATE_CHANGED_MESSAGE,
+    adjustmentFor,
+    countFailureMessage,
     countNotChangedMessage,
     describeAdjustError,
+    isNoResponseError,
     isSyncedItem,
+    parseAdjustResult,
     planItemWrite,
     type ItemWriteOutcome,
+    type QuantityAdjustment,
     type QuantityAdjustReason,
     type SyncedQuantityItem,
 } from '../lib/syncedQuantity';
@@ -121,18 +126,20 @@ function applyInventoryFilters<T extends FilterableInventoryQuery<T>>(
  */
 async function adjustSyncedQuantity(
     itemId: string,
-    delta: number,
+    adjustment: QuantityAdjustment,
     reason: QuantityAdjustReason
-): Promise<{ quantity: number | null; error: string | null }> {
-    const { data, error } = await supabase.rpc('adjust_synced_item_quantity', {
+): Promise<{ quantity: number | null; error: string | null; mayHaveApplied: boolean }> {
+    // The request id makes a retry of this same change safe: the database answers it as a replay.
+    const { data, error, status } = await supabase.rpc('adjust_synced_item_quantity', {
         p_item_id: itemId,
-        p_delta: delta,
+        p_delta: adjustment.delta,
         p_reason: reason,
+        p_request_id: adjustment.requestId,
     });
     if (error) {
-        return { quantity: null, error: describeAdjustError(error) };
+        return { quantity: null, error: describeAdjustError(error, status), mayHaveApplied: isNoResponseError(error, status) };
     }
-    return { quantity: typeof data === 'number' ? data : null, error: null };
+    return { quantity: parseAdjustResult(data).quantity, error: null, mayHaveApplied: false };
 }
 
 const SYNC_FIELDS_SELECT = 'id, quantity, qty_unlabeled, consignor_id, sync_enabled';
@@ -632,8 +639,8 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
         }
     };
 
-    const adjustQuantity = async (id: string, delta: number, reason: QuantityAdjustReason) => {
-        const result = await adjustSyncedQuantity(id, delta, reason);
+    const adjustQuantity = async (id: string, adjustment: QuantityAdjustment, reason: QuantityAdjustReason) => {
+        const result = await adjustSyncedQuantity(id, adjustment, reason);
         if (!result.error && result.quantity !== null) {
             const newQuantity = result.quantity;
             setItems((prev) => prev.map((i) => (i.id === id ? { ...i, quantity: newQuantity } : i)));
@@ -642,8 +649,9 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
     };
 
     /**
-     * Update an item. For a synced item the count changes only through `quantityDelta`, the
-     * amount the person typed, which goes to the adjustment RPC unchanged; an absolute
+     * Update an item. For a synced item the count changes only through `adjustment`, the
+     * amount the person typed with the request id of that change, which go to the adjustment
+     * RPC unchanged (a retry with the same request id is never applied twice); an absolute
      * `quantity` on a synced item is dropped and reported, never turned into a delta.
      * `knownItem` is the item the caller already has, which saves a lookup when it is not in
      * this hook's list.
@@ -651,16 +659,16 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
     const updateItem = async (
         id: string,
         updates: Partial<ItemInput>,
-        writeOptions?: { quantityDelta?: number; reason?: QuantityAdjustReason; knownItem?: SyncedQuantityItem }
+        writeOptions?: { adjustment?: QuantityAdjustment; reason?: QuantityAdjustReason; knownItem?: SyncedQuantityItem }
     ) => {
         try {
-            const quantityDelta = writeOptions?.quantityDelta;
+            const requestedAdjustment = writeOptions?.adjustment;
             // Get current item to check for quantity changes
             const currentItem = items.find((i) => i.id === id);
 
             // Classify the item only when a count is involved; look it up only when nobody has it.
             let classified: SyncedQuantityItem | null | undefined = currentItem ?? writeOptions?.knownItem;
-            if (!classified && (quantityDelta !== undefined || updates.quantity !== undefined)) {
+            if (!classified && (requestedAdjustment !== undefined || updates.quantity !== undefined)) {
                 const { data: found, error: lookupError } = await supabase
                     .from('items')
                     .select(SYNC_FIELDS_SELECT)
@@ -673,7 +681,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                 }
                 // The caller expected a synced item (typed delta) or an ordinary one (absolute
                 // quantity) and the database disagrees: its state changed since the screen loaded.
-                if ((quantityDelta !== undefined) !== isSyncedItem(classified)) {
+                if ((requestedAdjustment !== undefined) !== isSyncedItem(classified)) {
                     return { data: null, error: SYNC_STATE_CHANGED_MESSAGE };
                 }
             }
@@ -701,8 +709,8 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
             // Synced item: the quantity leaves the update; the typed delta is applied below.
             // Any other item: the same object comes back and nothing else changes.
             const plan = classified
-                ? planItemWrite(classified, finalUpdates, quantityDelta)
-                : { ok: true as const, fields: finalUpdates, delta: 0, droppedQuantity: false };
+                ? planItemWrite(classified, finalUpdates, requestedAdjustment)
+                : { ok: true as const, fields: finalUpdates, adjustment: null, droppedQuantity: false };
             if (!plan.ok) {
                 return { data: null, error: plan.error };
             }
@@ -736,19 +744,19 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                 setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
                 return { data: null, error: countNotChangedMessage(SYNC_STATE_CHANGED_MESSAGE) };
             }
-            if (plan.delta !== 0) {
-                const adjustment = await adjustSyncedQuantity(id, plan.delta, writeOptions?.reason ?? 'manual_edit');
+            if (plan.adjustment) {
+                const adjustment = await adjustSyncedQuantity(id, plan.adjustment, writeOptions?.reason ?? 'manual_edit');
                 if (adjustment.error) {
-                    // The other fields are saved; the count is not.
+                    // The other fields are saved; the count is not (or, with no answer, may be).
                     setItems((prev) => prev.map((item) => (item.id === id ? savedItem : item)));
-                    return { data: null, error: countNotChangedMessage(adjustment.error) };
+                    return { data: null, error: countFailureMessage({ error: adjustment.error, mayHaveApplied: adjustment.mayHaveApplied }) };
                 }
                 if (adjustment.quantity !== null) {
                     savedItem = { ...savedItem, quantity: adjustment.quantity };
                 }
                 // New stock needs labels; recorded only once the count has really changed.
-                if (plan.delta > 0) {
-                    const unlabeled = (savedItem.qty_unlabeled || 0) + plan.delta;
+                if (plan.adjustment.delta > 0) {
+                    const unlabeled = (savedItem.qty_unlabeled || 0) + plan.adjustment.delta;
                     const { error: labelError } = await supabase.from('items').update({ qty_unlabeled: unlabeled }).eq('id', id);
                     if (labelError) {
                         note = 'The count was changed, but the unlabeled count was not updated.';
@@ -839,7 +847,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
             if (isSyncedItem(item)) {
                 // Synced items take a relative adjustment (and may go below zero).
-                const adjustment = await adjustQuantity(id, -amount, 'manual_edit');
+                const adjustment = await adjustQuantity(id, adjustmentFor(null, -amount), 'manual_edit');
                 return { error: adjustment.error };
             }
 
@@ -891,7 +899,7 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
     // Batch update multiple items at once (for bulk edit)
     const updateItems = async (
-        updates: Array<{ id: string; changes: Partial<ItemInput>; quantityDelta?: number }>
+        updates: Array<{ id: string; changes: Partial<ItemInput>; adjustment?: QuantityAdjustment }>
     ): Promise<{ success: boolean; errors: string[]; outcomes: ItemWriteOutcome[]; notes: string[] }> => {
         const errors: string[] = [];
         const notes: string[] = [];
@@ -935,13 +943,13 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
             );
 
             // Process updates in parallel batches
-            const updatePromises = updates.map(async ({ id, changes, quantityDelta }) => {
+            const updatePromises = updates.map(async ({ id, changes, adjustment }) => {
                 // What this row actually did, so a retry resends only what did not happen.
-                const outcome: ItemWriteOutcome = { id, fieldsOk: false, deltaOk: quantityDelta === undefined ? null : false };
+                const outcome: ItemWriteOutcome = { id, fieldsOk: false, deltaOk: adjustment === undefined ? null : false };
                 outcomes.push(outcome);
                 try {
                     const currentItem = originalItems.find((i) => i.id === id);
-                    if (!currentItem && quantityDelta !== undefined) {
+                    if (!currentItem && adjustment !== undefined) {
                         throw new Error('Item not found');
                     }
                     const finalChanges = { ...changes };
@@ -963,8 +971,8 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
 
                     // Synced item: the quantity leaves the update; the typed delta is applied after.
                     const plan = currentItem
-                        ? planItemWrite(currentItem, finalChanges, quantityDelta)
-                        : { ok: true as const, fields: finalChanges, delta: 0, droppedQuantity: false };
+                        ? planItemWrite(currentItem, finalChanges, adjustment)
+                        : { ok: true as const, fields: finalChanges, adjustment: null, droppedQuantity: false };
                     if (!plan.ok) {
                         throw new Error(plan.error);
                     }
@@ -986,16 +994,17 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
                         throw new Error(countNotChangedMessage(SYNC_STATE_CHANGED_MESSAGE));
                     }
 
-                    if (plan.delta !== 0) {
-                        const adjustment = await adjustSyncedQuantity(id, plan.delta, 'bulk_edit');
-                        if (adjustment.error) {
-                            throw new Error(countNotChangedMessage(adjustment.error));
+                    if (plan.adjustment) {
+                        // The staged request id goes with it, so Confirm again after a lost answer is a replay.
+                        const result = await adjustSyncedQuantity(id, plan.adjustment, 'bulk_edit');
+                        if (result.error) {
+                            throw new Error(countFailureMessage({ error: result.error, mayHaveApplied: result.mayHaveApplied }));
                         }
                         outcome.deltaOk = true;
-                        if (plan.delta > 0 && currentItem) {
+                        if (plan.adjustment.delta > 0 && currentItem) {
                             const { error: labelError } = await supabase
                                 .from('items')
-                                .update({ qty_unlabeled: (currentItem.qty_unlabeled || 0) + plan.delta })
+                                .update({ qty_unlabeled: (currentItem.qty_unlabeled || 0) + plan.adjustment.delta })
                                 .eq('id', id);
                             if (labelError) {
                                 notes.push(`${currentItem.name}: the count was changed, but the unlabeled count was not updated.`);

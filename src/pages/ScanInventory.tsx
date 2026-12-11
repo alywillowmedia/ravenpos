@@ -8,7 +8,8 @@ import { Input } from '../components/ui/Input';
 import { useInventory } from '../hooks/useInventory';
 import { cn } from '../lib/utils';
 import { isSyncedItem } from '../lib/syncedQuantity';
-import { runScanBatch, subtractApplied } from '../lib/scanInventoryBatch';
+import { rememberRequests, runScanBatch, scanAdjustment, subtractApplied } from '../lib/scanInventoryBatch';
+import type { QuantityAdjustment } from '../lib/syncedQuantity';
 import type { Item } from '../types';
 
 type ScanMode = 'add' | 'remove';
@@ -16,6 +17,8 @@ type ScanMode = 'add' | 'remove';
 interface ScannedItem {
     item: Item;
     quantityChange: number;
+    /** Synced items: the change last sent for this entry, with its request id (reused on a retry of the same change). */
+    request?: QuantityAdjustment;
 }
 
 const headerCellStyles = 'px-5 py-2.5 text-[12.5px] font-medium text-[var(--color-muted)] whitespace-nowrap';
@@ -111,13 +114,19 @@ export function ScanInventory() {
         setError(null);
 
         try {
+            // Each synced entry carries one request id for its change; a failed entry keeps it, so
+            // submitting again after a lost answer is recognised as the same change, never applied twice.
+            const submitted = scannedItems.map((si) =>
+                isSyncedItem(si.item) ? { ...si, request: scanAdjustment(si, mode) } : si
+            );
+            setScannedItems((prev) => rememberRequests(prev, submitted));
+
             // One at a time. Entries that succeed leave the list, so a retry can never repeat
             // an adjustment that already went through; only failed entries remain.
-            const batch = await runScanBatch(scannedItems, async (si) => {
-                if (isSyncedItem(si.item)) {
+            const batch = await runScanBatch(submitted, async (si) => {
+                if (isSyncedItem(si.item) && si.request) {
                     // Synced with Shopify: a relative adjustment, not clamped at zero.
-                    const delta = mode === 'add' ? si.quantityChange : -si.quantityChange;
-                    const adjustment = await adjustQuantity(si.item.id, delta, 'scan_inventory');
+                    const adjustment = await adjustQuantity(si.item.id, si.request, 'scan_inventory');
                     return adjustment.error;
                 }
 

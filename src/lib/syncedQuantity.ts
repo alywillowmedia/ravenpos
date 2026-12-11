@@ -67,14 +67,95 @@ export function countNotChangedMessage(reason: string): string {
 }
 
 /**
+ * Shown when an adjustment got no answer (the connection dropped or timed out): it may have been
+ * applied. Every adjustment carries a request id that is reused when it is sent again, so the
+ * database never applies the same change twice and trying again is safe.
+ */
+export const NO_RESPONSE_MESSAGE =
+    'The connection dropped before the server answered, so the count may already have changed. ' +
+    'Trying again is safe: the same change is never applied twice.';
+
+/** HTTP statuses that mean "no answer from the database" (gateway errors and timeouts). */
+const NO_RESPONSE_STATUSES = new Set([0, 408, 502, 503, 504, 520, 521, 522, 523, 524]);
+
+/**
+ * True when an RPC failure means the request may never have been answered: a network error or an
+ * aborted request (supabase-js reports status 0 and an empty code) or a gateway timeout. A
+ * database error (it has a SQLSTATE code) always got an answer. Only the adjustment call passes a
+ * status, so every other path keeps its earlier messages.
+ */
+export function isNoResponseError(error: { message?: string; code?: string } | null | undefined, status?: number): boolean {
+    if (!error || error.code) return false;
+    return typeof status === 'number' && NO_RESPONSE_STATUSES.has(status);
+}
+
+/**
  * Turns a failure from the adjustment RPC, or from the database's direct-write guard, into a
  * message for the person using the screen. Both mean the item's sync state is not what the
- * screen thought, so the answer is the same: reload.
+ * screen thought, so the answer is the same: reload. A call that got no answer may have been
+ * applied, and says so.
  */
-export function describeAdjustError(error: { message?: string } | null | undefined): string {
+export function describeAdjustError(error: { message?: string; code?: string } | null | undefined, status?: number): string {
+    if (isNoResponseError(error, status)) return NO_RESPONSE_MESSAGE;
     const message = error?.message || '';
     if (message.includes('synced with Shopify')) return SYNC_STATE_CHANGED_MESSAGE;
     return message || 'The adjustment failed.';
+}
+
+/** The message for a count adjustment that failed after the other fields were saved. */
+export function countFailureMessage(result: { error: string; mayHaveApplied: boolean }): string {
+    if (result.mayHaveApplied) return `Other changes were saved. ${result.error}`;
+    return countNotChangedMessage(result.error);
+}
+
+// ---------------------------------------------------------------------------
+// Request ids: every call to adjust_synced_item_quantity carries one, generated once per user
+// intent (when the change is staged) and reused on every retry of that same change. The
+// database stamps it on the queued change and answers a second call with the same id as a
+// replay, so a retry after a lost response never applies the change twice.
+// ---------------------------------------------------------------------------
+
+/** A typed count change together with the request id that makes it safe to send again. */
+export interface QuantityAdjustment {
+    readonly delta: number;
+    readonly requestId: string;
+}
+
+export function newRequestId(): string {
+    return globalThis.crypto.randomUUID();
+}
+
+/** The adjustment to send for `delta`: the pending one when it is the same change (a retry), otherwise a new one. */
+export function adjustmentFor(pending: QuantityAdjustment | null | undefined, delta: number): QuantityAdjustment {
+    if (pending && pending.delta === delta) return pending;
+    return { delta, requestId: newRequestId() };
+}
+
+/**
+ * Request id for one refund line's restock, derived from the refund and the sale line so that the
+ * same refund line always yields the same id (name-based UUID, version 5 layout, SHA-1).
+ */
+export async function refundRestockRequestId(refundId: string, saleItemId: string): Promise<string> {
+    const text = `ravenpos-refund-restock-v1:${refundId}:${saleItemId}`;
+    const digest = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-1', new TextEncoder().encode(text)));
+    const bytes = digest.slice(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** Reads the adjust RPC's answer: {"quantity": n, "replayed": bool}. */
+export function parseAdjustResult(data: unknown): { quantity: number | null; replayed: boolean } {
+    if (!data || typeof data !== 'object') return { quantity: null, replayed: false };
+    const { quantity, replayed } = data as { quantity?: unknown; replayed?: unknown };
+    return { quantity: typeof quantity === 'number' ? quantity : null, replayed: replayed === true };
+}
+
+/** The request id for a bulk-edit row's staged "Adjust by" amount: kept while the amount is unchanged. */
+export function stagedAdjustRequestId(existing: { newValue: unknown; requestId?: string } | undefined, newValue: unknown): string {
+    if (existing && existing.requestId && existing.newValue === newValue) return existing.requestId;
+    return newRequestId();
 }
 
 // ---------------------------------------------------------------------------
@@ -94,69 +175,74 @@ export function parseAdjustInput(raw: string): number | null {
 
 /**
  * Turns form state into what the update API takes. A synced item sends its typed amount as
- * `quantityDelta` and no quantity; any other item (or a new one) sends its absolute quantity
- * and no delta.
+ * `adjustment` (keeping the pending request id when the amount is unchanged, so a retry is
+ * recognised) and no quantity; any other item (or a new one) sends its absolute quantity and no
+ * adjustment.
  */
 export function buildItemSubmission<T extends { quantity?: number }>(
     item: SyncedItemFields | undefined,
     fields: T,
-    adjustBy: number
-): { fields: T | Omit<T, 'quantity'>; quantityDelta?: number } {
+    adjustBy: number,
+    pending: QuantityAdjustment | null
+): { fields: T | Omit<T, 'quantity'>; adjustment?: QuantityAdjustment } {
     if (item && isSyncedItem(item)) {
         const { quantity: _ignored, ...rest } = fields;
         void _ignored;
-        return { fields: rest, quantityDelta: adjustBy };
+        return { fields: rest, adjustment: adjustmentFor(pending, adjustBy) };
     }
     return { fields };
 }
 
 export type ItemWritePlan<T> =
-    | { ok: true; fields: T | Omit<T, 'quantity'>; delta: number; droppedQuantity: boolean }
+    | { ok: true; fields: T | Omit<T, 'quantity'>; adjustment: QuantityAdjustment | null; droppedQuantity: boolean }
     | { ok: false; error: string };
 
 /**
  * Decides how an update is written, given the item's current classification.
- * - synced + typed delta: fields without quantity, delta as typed.
- * - synced + absolute quantity and no delta (a programming error or a stale screen): the
+ * - synced + typed adjustment: fields without quantity, the adjustment (delta as typed, with its
+ *   request id) unchanged; a zero amount means no adjustment call.
+ * - synced + absolute quantity and no adjustment (a programming error or a stale screen): the
  *   quantity is dropped and flagged; no delta is ever derived from it.
- * - delta supplied but the item is not synced (state changed since the screen loaded): refused.
+ * - adjustment supplied but the item is not synced (state changed since the screen loaded): refused.
  * - otherwise the updates object is returned untouched.
  */
 export function planItemWrite<T extends { quantity?: number }>(
     item: SyncedItemFields,
     updates: T,
-    quantityDelta: number | undefined
+    adjustment: QuantityAdjustment | undefined
 ): ItemWritePlan<T> {
     const synced = isSyncedItem(item);
-    if (quantityDelta !== undefined && !synced) {
+    if (adjustment !== undefined && !synced) {
         return { ok: false, error: SYNC_STATE_CHANGED_MESSAGE };
     }
     if (!synced) {
-        return { ok: true, fields: updates, delta: 0, droppedQuantity: false };
+        return { ok: true, fields: updates, adjustment: null, droppedQuantity: false };
     }
     const { quantity, ...rest } = updates;
     return {
         ok: true,
         fields: rest,
-        delta: quantityDelta ?? 0,
-        droppedQuantity: quantityDelta === undefined && quantity !== undefined,
+        adjustment: adjustment && adjustment.delta !== 0 ? adjustment : null,
+        droppedQuantity: adjustment === undefined && quantity !== undefined,
     };
 }
 
-/** Separates a bulk-edit row's staged changes into field changes and the typed delta. */
+/** Separates a bulk-edit row's staged changes into field changes and the typed adjustment (with its request id). */
 export function splitStagedChanges(
-    staged: Map<string, { field: string; newValue: unknown }>
-): { changes: Record<string, unknown>; quantityDelta: number | undefined } {
+    staged: Map<string, { field: string; newValue: unknown; requestId?: string }>
+): { changes: Record<string, unknown>; adjustment: QuantityAdjustment | undefined } {
     const changes: Record<string, unknown> = {};
-    let quantityDelta: number | undefined;
+    let adjustment: QuantityAdjustment | undefined;
     staged.forEach((change) => {
         if (change.field === QUANTITY_ADJUST_FIELD) {
-            quantityDelta = Number(change.newValue);
+            // The id was assigned when the amount was staged (stagedAdjustRequestId); one staged without
+            // an id (never expected) still gets one, it just could not be recognised on a later retry.
+            adjustment = { delta: Number(change.newValue), requestId: change.requestId ?? newRequestId() };
         } else {
             changes[change.field] = change.newValue;
         }
     });
-    return { changes, quantityDelta };
+    return { changes, adjustment };
 }
 
 /**

@@ -1,4 +1,4 @@
-import { useState, FormEvent } from 'react';
+import { useRef, useState, FormEvent } from 'react';
 import { Input } from '../ui/Input';
 import { Button } from '../ui/Button';
 import { Select } from '../ui/Select';
@@ -6,13 +6,13 @@ import { ImageUpload } from '../ui/ImageUpload';
 import { useCategories } from '../../hooks/useCategories';
 import type { Item , ItemInput } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
-import { buildItemSubmission, isSyncedItem, nextAdjustInput, parseAdjustInput } from '../../lib/syncedQuantity';
+import { buildItemSubmission, isSyncedItem, nextAdjustInput, parseAdjustInput, type QuantityAdjustment } from '../../lib/syncedQuantity';
 import { SyncedQuantityFields } from '../inventory/SyncedQuantityFields';
 
 interface VendorItemFormProps {
     item?: Item;
     consignorId: string;
-    onSubmit: (data: Partial<ItemInput>, options?: { quantityDelta?: number }) => Promise<{ error: string | null }>;
+    onSubmit: (data: Partial<ItemInput>, options?: { adjustment?: QuantityAdjustment }) => Promise<{ error: string | null }>;
     onCancel: () => void;
 }
 
@@ -36,6 +36,9 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
     // Items synced with Shopify take the count as a relative "Adjust by", never an absolute value.
     const isSynced = item ? isSyncedItem(item) : false;
     const [adjustBy, setAdjustBy] = useState('0');
+    // The count change sent but not yet confirmed, with its request id: a retry of the same amount reuses it,
+    // so it can never be applied twice. Cleared once a save goes through.
+    const pendingAdjustment = useRef<QuantityAdjustment | null>(null);
 
     const [formData, setFormData] = useState<VendorItemFormData>({
         sku: item?.sku || '',
@@ -98,11 +101,13 @@ export function VendorItemForm({ item, consignorId, onSubmit, onCancel }: Vendor
             quantity: normalizedQuantity,
             price: normalizedPrice,
             compare_at_price: normalizedCompareAtPrice,
-        }, adjust ?? 0);
+        }, adjust ?? 0, pendingAdjustment.current);
+        pendingAdjustment.current = submission.adjustment ?? null;
         const result = await onSubmit(
             submission.fields as Partial<ItemInput>,
-            submission.quantityDelta !== undefined ? { quantityDelta: submission.quantityDelta } : undefined
+            submission.adjustment !== undefined ? { adjustment: submission.adjustment } : undefined
         );
+        if (!result.error) pendingAdjustment.current = null;
         setIsSubmitting(false);
 
         // Reset once the save went through; keep what was typed after a failure so it can be retried.

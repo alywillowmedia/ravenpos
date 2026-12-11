@@ -2,7 +2,7 @@ import { useState, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import { calculateProRatedRefundAmount } from '../lib/refundCalculations';
 import { allocateRefundToTenders, getSaleTenders, sumTenderAmounts } from '../lib/tenders';
-import { describeAdjustError, isSyncedItem } from '../lib/syncedQuantity';
+import { describeAdjustError, isNoResponseError, isSyncedItem, newRequestId, refundRestockRequestId } from '../lib/syncedQuantity';
 import type { Sale, SaleItem, RefundItem, Refund, PaymentBreakdownEntry } from '../types';
 
 interface SaleWithItems {
@@ -260,14 +260,29 @@ export function useRefunds() {
                     if (currentItem && isSyncedItem(currentItem)) {
                         // Synced with Shopify: the count goes up by exactly the refunded units, as an
                         // adjustment. Labels are recorded only once the adjustment has succeeded.
-                        const { error: adjustError } = await supabase.rpc('adjust_synced_item_quantity', {
+                        // The request id is derived from this refund line, so sending it again (below,
+                        // after no answer) can never restock twice.
+                        const requestId = refund?.id
+                            ? await refundRestockRequestId(String(refund.id), item.sale_item_id)
+                            : newRequestId();
+                        const restock = () => supabase.rpc('adjust_synced_item_quantity', {
                             p_item_id: item.item_id,
                             p_delta: item.quantity,
                             p_reason: 'refund_restock',
+                            p_request_id: requestId,
                         });
+                        let { error: adjustError, status: adjustStatus } = await restock();
+                        if (adjustError && isNoResponseError(adjustError, adjustStatus)) {
+                            // No answer: it may have been applied. Sending the same request again is safe.
+                            ({ error: adjustError, status: adjustStatus } = await restock());
+                        }
                         if (adjustError) {
                             console.error('Failed to restock synced item:', item.item_id);
-                            restockWarnings.push(`${item.name}: the count was not changed. ${describeAdjustError(adjustError)}`);
+                            restockWarnings.push(
+                                isNoResponseError(adjustError, adjustStatus)
+                                    ? `${item.name}: the restock may or may not have been applied (the connection dropped twice). Check the item's count; if the units are not there, add them with "Adjust by".`
+                                    : `${item.name}: the count was not changed. ${describeAdjustError(adjustError, adjustStatus)}`
+                            );
                         } else {
                             const { error: labelError } = await supabase
                                 .from('items')

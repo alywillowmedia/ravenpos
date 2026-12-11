@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
     QUANTITY_ADJUST_FIELD,
+    adjustmentFor,
     SHOPIFY_SYNC_CONSIGNOR_ID,
     SYNC_STATE_CHANGED_MESSAGE,
     buildItemSubmission,
@@ -34,83 +35,85 @@ describe('parseAdjustInput', () => {
 
 describe('buildItemSubmission', () => {
     it('for a synced item sends the typed amount unchanged and no quantity', () => {
-        const result = buildItemSubmission(synced(5), { name: 'x', quantity: 5 }, 2);
-        expect(result.quantityDelta).toBe(2);
+        const result = buildItemSubmission(synced(5), { name: 'x', quantity: 5 }, 2, null);
+        expect(result.adjustment?.delta).toBe(2);
         expect(result.fields).toEqual({ name: 'x' });
         expect('quantity' in result.fields).toBe(false);
     });
 
     it('does not depend on the count the item currently has', () => {
-        expect(buildItemSubmission(synced(5), { quantity: 5 }, 2).quantityDelta).toBe(2);
-        expect(buildItemSubmission(synced(4), { quantity: 4 }, 2).quantityDelta).toBe(2);
-        expect(buildItemSubmission(synced(5), { quantity: 5 }, -3).quantityDelta).toBe(-3);
+        expect(buildItemSubmission(synced(5), { quantity: 5 }, 2, null).adjustment?.delta).toBe(2);
+        expect(buildItemSubmission(synced(4), { quantity: 4 }, 2, null).adjustment?.delta).toBe(2);
+        expect(buildItemSubmission(synced(5), { quantity: 5 }, -3, null).adjustment?.delta).toBe(-3);
     });
 
     it('for an ordinary item keeps the absolute quantity and sends no delta', () => {
         const fields = { name: 'x', quantity: 7 };
-        const result = buildItemSubmission(plain(5), fields, 2);
+        const result = buildItemSubmission(plain(5), fields, 2, null);
         expect(result.fields).toBe(fields);
-        expect(result.quantityDelta).toBeUndefined();
+        expect(result.adjustment).toBeUndefined();
     });
 
     it('treats a legacy-flagged item of another vendor and a new item as ordinary', () => {
         const fields = { quantity: 3 };
-        expect(buildItemSubmission(legacy(5), fields, 2).quantityDelta).toBeUndefined();
-        expect(buildItemSubmission(undefined, fields, 0).fields).toBe(fields);
+        expect(buildItemSubmission(legacy(5), fields, 2, null).adjustment).toBeUndefined();
+        expect(buildItemSubmission(undefined, fields, 0, null).fields).toBe(fields);
     });
 });
 
 describe('planItemWrite', () => {
     it('synced item with a delta: drops any quantity, applies the delta as given', () => {
-        const plan = planItemWrite(synced(4), { name: 'x', quantity: 9 }, 2);
-        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, delta: 2, droppedQuantity: false });
+        const adjustment = adjustmentFor(null, 2);
+        const plan = planItemWrite(synced(4), { name: 'x', quantity: 9 }, adjustment);
+        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, adjustment, droppedQuantity: false });
     });
 
     it('synced item with an absolute quantity and no delta: quantity dropped, flagged, no delta derived', () => {
         const plan = planItemWrite(synced(4), { name: 'x', quantity: 9 }, undefined);
-        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, delta: 0, droppedQuantity: true });
+        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, adjustment: null, droppedQuantity: true });
     });
 
     it('synced item with fields only is a plain field write', () => {
         const plan = planItemWrite(synced(4), { name: 'x' } as { name: string; quantity?: number }, undefined);
-        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, delta: 0, droppedQuantity: false });
+        expect(plan).toEqual({ ok: true, fields: { name: 'x' }, adjustment: null, droppedQuantity: false });
     });
 
     it('a delta for an item that is not synced (state changed) is refused with the reload message', () => {
-        expect(planItemWrite(plain(4), { name: 'x' } as { quantity?: number }, 2)).toEqual({ ok: false, error: SYNC_STATE_CHANGED_MESSAGE });
-        expect(planItemWrite(legacy(4), { name: 'x' } as { quantity?: number }, 2)).toEqual({ ok: false, error: SYNC_STATE_CHANGED_MESSAGE });
+        expect(planItemWrite(plain(4), { name: 'x' } as { quantity?: number }, adjustmentFor(null, 2))).toEqual({ ok: false, error: SYNC_STATE_CHANGED_MESSAGE });
+        expect(planItemWrite(legacy(4), { name: 'x' } as { quantity?: number }, adjustmentFor(null, 2))).toEqual({ ok: false, error: SYNC_STATE_CHANGED_MESSAGE });
     });
 
     it('ordinary item without a delta passes the same updates object through', () => {
         const updates = { quantity: 9 };
         const plan = planItemWrite(plain(4), updates, undefined);
         expect(plan.ok && plan.fields).toBe(updates);
-        expect(plan.ok && plan.delta).toBe(0);
+        expect(plan.ok && plan.adjustment).toBeNull();
     });
 });
 
 describe('splitStagedChanges (bulk edit)', () => {
+    const REQ = '33333333-3333-4333-8333-333333333333';
     const staged = (entries: Array<[string, unknown]>) =>
-        new Map(entries.map(([field, newValue]) => [field, { field, originalValue: null, newValue }]));
+        new Map(entries.map(([field, newValue]) => [field, { field, originalValue: null, newValue, requestId: REQ }]));
 
     it('keeps an absolute quantity for ordinary rows', () => {
         expect(splitStagedChanges(staged([['quantity', 9], ['price', 3]]))).toEqual({
             changes: { quantity: 9, price: 3 },
-            quantityDelta: undefined,
+            adjustment: undefined,
         });
     });
 
     it('keeps the typed delta for synced rows, apart from the field changes', () => {
         expect(splitStagedChanges(staged([[QUANTITY_ADJUST_FIELD, -2], ['price', 3]]))).toEqual({
             changes: { price: 3 },
-            quantityDelta: -2,
+            adjustment: { delta: -2, requestId: REQ },
         });
     });
 
-    it('is independent of any item list, so a cache refresh cannot change the delta', () => {
+    it('is independent of any item list, so a cache refresh cannot change the delta or its id', () => {
         const map = staged([[QUANTITY_ADJUST_FIELD, 4]]);
-        expect(splitStagedChanges(map).quantityDelta).toBe(4);
-        expect(splitStagedChanges(map).quantityDelta).toBe(4);
+        expect(splitStagedChanges(map).adjustment).toEqual({ delta: 4, requestId: REQ });
+        expect(splitStagedChanges(map).adjustment).toEqual({ delta: 4, requestId: REQ });
     });
 });
 

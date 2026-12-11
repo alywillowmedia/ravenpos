@@ -187,6 +187,28 @@ describe('rpc contract: calls from the page', () => {
     });
 });
 
+// The count adjustment (not named "shopify") is called from the inventory and refund hooks; it needs a request id.
+const adjustCallers = (function walk(dir: string): string[] {
+    return readdirSync(dir).flatMap((n) => {
+        const p = join(dir, n);
+        return statSync(p).isDirectory() ? walk(p) : /\.tsx?$/.test(p) ? [p] : [];
+    });
+})(SRC).filter((f) => /\.rpc\s*\(\s*'adjust_synced_item_quantity'/.test(readFileSync(f, 'utf8')));
+
+describe('rpc contract: the count adjustment', () => {
+    it('is called from the inventory and refund hooks', () => {
+        expect(adjustCallers.map((f) => relative(ROOT, f)).sort()).toEqual(['src/hooks/useInventory.ts', 'src/hooks/useRefunds.ts']);
+    });
+
+    it('every call passes the four parameters, the request id included', () => {
+        expect(fns.get('adjust_synced_item_quantity')!.map((p) => p.name)).toEqual(['p_item_id', 'p_delta', 'p_reason', 'p_request_id']);
+        const problems = adjustCallers.flatMap((f) => checkRpcCalls(readFileSync(f, 'utf8'), fns, relative(ROOT, f), /^adjust_synced_item_quantity$/));
+        expect(problems).toEqual([]);
+        expect(checkRpcCalls(`supabase.rpc('adjust_synced_item_quantity', { p_item_id: a, p_delta: 1, p_reason: 'manual_edit' })`, fns, 's').join('\n'))
+            .toMatch(/missing required argument p_request_id/);
+    });
+});
+
 describe('alert kinds', () => {
     const kinds = [...migrationFiles]
         .reverse()

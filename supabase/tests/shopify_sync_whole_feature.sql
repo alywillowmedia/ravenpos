@@ -210,7 +210,7 @@ AS $$ SELECT shopify_level FROM wf_proof.levels WHERE item_id = p_item $$;
 CREATE FUNCTION wf_proof.adj(p_who text, p_item uuid, p_delta integer, p_reason text) RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO wf_proof.adj_log (who, item_id, delta, reason, returned) VALUES (p_who, p_item, p_delta, p_reason,
-    public.adjust_synced_item_quantity(p_item, p_delta, p_reason));
+    (public.adjust_synced_item_quantity(p_item, p_delta, p_reason, gen_random_uuid())->>'quantity')::int);
 END $$;
 
 GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA wf_proof TO PUBLIC;
@@ -623,17 +623,17 @@ SELECT * FROM wf_proof.check_phase('phase 12 (mid-life recovery point)', 2, 3);
 SAVEPOINT n13a;
 SELECT wf_proof.become('authenticated', :'admin_user');
 SELECT wf_proof.attempt('13a', 'admin session', 'adjust_synced_item_quantity on another vendor''s item is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
 SELECT wf_proof.attempt('13a', 'admin session', 'adjust_synced_item_quantity on a real other-vendor item is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'real_pos'), 'err:P0001:Item is not synced with Shopify');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'real_pos'), 'err:P0001:Item is not synced with Shopify');
 SELECT wf_proof.become('authenticated', :'staff_user');
 SELECT wf_proof.attempt('13a', 'employee session', 'adjust_synced_item_quantity on another vendor''s item is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'scan_inventory')$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'scan_inventory', gen_random_uuid())$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
 SELECT wf_proof.become('authenticated', :'other_vendor_user');
 SELECT wf_proof.attempt('13a', 'the other vendor''s own login', 'adjust_synced_item_quantity on its own (unsynced) item is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'oa'), 'err:P0001:Item is not synced with Shopify');
 SELECT wf_proof.attempt('13a', 'the other vendor''s own login', 'adjust_synced_item_quantity on an Alywillow item is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'i1'), 'err:P0001:Not allowed');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'i1'), 'err:P0001:Not allowed');
 SELECT wf_proof.become('service_role', NULL);
 SELECT wf_proof.attempt('13a', 'service_role', 'enable_shopify_item_sync on another vendor''s item is refused',
   format($$SELECT public.enable_shopify_item_sync(%L, 5, now())$$, :'oa'), 'err:P0001:Item is not of the configured vendor: ' || :'oa');
@@ -832,7 +832,7 @@ SELECT wf_proof.attempt('13e', 'anon session', fname || ' is refused', call,
 SELECT wf_proof.attempt('13e', 'anon session', 'shopify_sync_status is refused', 'SELECT public.shopify_sync_status()',
   'err:42501:permission denied for function shopify_sync_status');
 SELECT wf_proof.attempt('13e', 'anon session', 'adjust_synced_item_quantity is refused',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'i1'), 'err:42501:permission denied for function adjust_synced_item_quantity');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'i1'), 'err:42501:permission denied for function adjust_synced_item_quantity');
 SELECT wf_proof.attempt('13e', 'anon session', 'shopify_snapshot_batches is refused', 'SELECT * FROM public.shopify_snapshot_batches(5)',
   'err:42501:permission denied for function shopify_snapshot_batches');
 SELECT wf_proof.attempt('13e', 'anon session', 'shopify_stranded_outbox is refused', 'SELECT * FROM public.shopify_stranded_outbox(5)',
@@ -1011,7 +1011,7 @@ SELECT public.set_shopify_sync_paused(FALSE, NULL);
 SELECT count(*) AS claimed_after_restore FROM public.claim_shopify_outbox(500) \gset
 SELECT wf_proof.become('authenticated', :'admin_user');
 SELECT wf_proof.attempt('14b', 'admin session', 'adjust_synced_item_quantity on a restored Alywillow item is refused (not synced)',
-  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'i1'), 'err:P0001:Item is not synced with Shopify');
+  format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'i1'), 'err:P0001:Item is not synced with Shopify');
 SELECT wf_proof.attempt('14b', 'admin session', 'a direct quantity write on a restored Alywillow item works again, as before the sync',
   format('UPDATE public.items SET quantity = quantity + 1 WHERE id = %L', :'i1'), 'ok:1');
 SELECT shopify_sync_status() AS status_json \gset

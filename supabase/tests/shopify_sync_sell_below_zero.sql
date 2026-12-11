@@ -178,7 +178,7 @@ SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', :'staff_user', TRUE);
 SELECT lives_ok(format($$UPDATE public.items SET qty_unlabeled = 2 WHERE id = %L$$, :'synced_five'),
   'staff: updating qty_unlabeled on a synced item is allowed');
-SELECT is(public.adjust_synced_item_quantity(:'synced_five'::uuid, 2, 'refund_restock'), 4,
+SELECT is((public.adjust_synced_item_quantity(:'synced_five'::uuid, 2, 'refund_restock', gen_random_uuid())->>'quantity')::int, 4,
   'staff: refund restock adjustment returns the new count');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'restock queued exactly one outbox row');
@@ -188,7 +188,7 @@ SELECT is((SELECT reason FROM public.shopify_outbox), 'refund_restock', 'restock
 -- A legacy-flagged item cannot be adjusted through the RPC (the client must write it directly).
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', :'staff_user', TRUE);
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'refund_restock')$$, :'legacy_zero'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'refund_restock', gen_random_uuid())$$, :'legacy_zero'),
   'P0001', 'Item is not synced with Shopify', 'adjust RPC refuses the legacy-flagged item');
 SELECT lives_ok(format($$UPDATE public.items SET quantity = quantity + 1, qty_unlabeled = qty_unlabeled + 1 WHERE id = %L$$, :'legacy_zero'),
   'direct restock of the legacy-flagged item still works');
@@ -220,11 +220,11 @@ SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'refused mixed c
 -- adjust_synced_item_quantity as vendors.
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', :'aly_vendor_user', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'synced_zero'::uuid, 3, 'manual_edit'), 3, 'the sync vendor can adjust their own synced item');
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'unsynced_zero'),
+SELECT is((public.adjust_synced_item_quantity(:'synced_zero'::uuid, 3, 'manual_edit', gen_random_uuid())->>'quantity')::int, 3, 'the sync vendor can adjust their own synced item');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'unsynced_zero'),
   'P0001', 'Item is not synced with Shopify', 'the sync vendor cannot adjust their unsynced item');
 SELECT set_config('request.jwt.claim.sub', :'other_vendor_user', TRUE);
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit')$$, :'synced_zero'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'manual_edit', gen_random_uuid())$$, :'synced_zero'),
   'P0001', 'Not allowed', 'another vendor cannot adjust the synced item');
 RESET ROLE;
 SELECT is((SELECT quantity FROM public.items WHERE id = :'synced_zero'::uuid), 3, 'only the permitted adjustment applied');

@@ -107,7 +107,7 @@ SELECT is((SELECT COUNT(*)::int FROM public.sync_log WHERE item_id = :'item_a'),
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'item_a'::uuid, -1, 'scan_inventory'), 6, 'adjust after apply still works');
+SELECT is((public.adjust_synced_item_quantity(:'item_a'::uuid, -1, 'scan_inventory', gen_random_uuid())->>'quantity')::int, 6, 'adjust after apply still works');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'item_a' AND status = 'pending'), 1,
   'adjust after apply in the same transaction still queues an outbox row');
@@ -222,7 +222,7 @@ SELECT throws_ok($$SELECT public.apply_shopify_inventory_level('inv-A', 1, now()
 -- ---------------------------------------------------------------------------
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'item_a'::uuid, -2, 'scan_inventory'), 8, 'adjust for reclaim test');
+SELECT is((public.adjust_synced_item_quantity(:'item_a'::uuid, -2, 'scan_inventory', gen_random_uuid())->>'quantity')::int, 8, 'adjust for reclaim test');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.claim_shopify_outbox(10)), 1, 'claim #1');
 UPDATE public.shopify_outbox SET claimed_at = now() - interval '3 minutes' WHERE item_id = :'item_a' AND status = 'sending';
