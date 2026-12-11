@@ -7,6 +7,7 @@ import { getCachedAvatarUrl } from '../../lib/avatar';
 import { PrinterSettings } from '../PrinterSettings';
 import { ChangelogModal } from './ChangelogModal';
 import { PortalShell } from './PortalShell';
+import { ShopifySyncBanner } from './ShopifySyncBanner';
 import type { ProfileMenuAction } from './PortalSidebar';
 import { adminNavigation } from './portalNavigation';
 
@@ -52,6 +53,7 @@ export function AdminLayout({ children }: AdminLayoutProps) {
                 menuActions={menuActions}
                 messaging={messaging}
             >
+                <ShopifySyncBanner />
                 {children || <Outlet key={location.pathname} context={{ messaging }} />}
             </PortalShell>
             <ChangelogModal isOpen={isChangelogOpen} onClose={() => setIsChangelogOpen(false)} />

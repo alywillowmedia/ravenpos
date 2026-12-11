@@ -342,12 +342,12 @@ INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta
   ('c4000000-0000-0000-0000-0000000000f8', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', NULL, TRUE),
   ('c4000000-0000-0000-0000-0000000000f9', :'item_e', 'inv-E', -1, 'pending', 1, now() - interval '13 hours', NULL, FALSE),
   ('c4000000-0000-0000-0000-0000000000fa', :'item_e', 'inv-E', -1, 'sending', 1, now(), now(), FALSE);
-SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":1,"expired":2}'::jsonb, 'housekeeping returns the counts');
+SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":1,"expired":2,"expired_failed":1,"expired_needs_review":1}'::jsonb, 'housekeeping returns the counts');
 SELECT is((SELECT status || '/' || had_unknown_outcome::text FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f7'), 'pending/true', 'stale sending row requeued and flagged');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f8'), 'needs_review', 'expired flagged row needs review');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000f9'), 'failed', 'expired unflagged row failed');
 SELECT is((SELECT status FROM public.shopify_outbox WHERE id = 'c4000000-0000-0000-0000-0000000000fa'), 'sending', 'fresh sending row untouched');
-SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":0,"expired":0}'::jsonb, 'second call is a no-op');
+SELECT is(public.shopify_outbox_housekeeping(), '{"requeued":0,"expired":0,"expired_failed":0,"expired_needs_review":0}'::jsonb, 'second call is a no-op');
 DELETE FROM public.shopify_outbox;
 
 -- ---------------------------------------------------------------------------

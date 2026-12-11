@@ -4,11 +4,13 @@
 // or by an admin user from the browser.
 
 import { corsHeaders } from '../_shared/cors.ts'
-import { createAlertEmailSender } from '../_shared/shopifyAlertEmail.ts'
+import { createAlertEmailSender, syncSecretValues } from '../_shared/shopifyAlertEmail.ts'
 import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
 import { createShopifyClient } from '../_shared/shopifySync/client.ts'
 import { runWorker } from '../_shared/shopifySync/worker.ts'
+import { alertRunFailure } from '../_shared/shopifySync/watchdog.ts'
+import type { AlertDeps } from '../_shared/shopifySync/alerts.ts'
 
 const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers })
@@ -21,6 +23,8 @@ Deno.serve(async (req) => {
         return json({ error: 'Method not allowed' }, 405)
     }
 
+    // Set once the caller is authorised, so a run that then fails outright can raise an alert.
+    let alertDeps: AlertDeps | null = null
     try {
         const adminClient = createServiceClient(Deno.env.get('SUPABASE_URL')!, Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!)
         // Cron secret or admin JWT.
@@ -28,6 +32,7 @@ Deno.serve(async (req) => {
 
         // Read the config once; the worker reuses it.
         const baseDb = createSyncDb(adminClient)
+        alertDeps = { db: baseDb, sendEmail: createAlertEmailSender() }
         const config = await baseDb.getConfig()
         const db = { ...baseDb, getConfig: async () => config }
         if (!config) {
@@ -52,6 +57,8 @@ Deno.serve(async (req) => {
         return json(result)
     } catch (error) {
         console.error('shopify-sync-worker error:', error instanceof Error ? error.message : 'unknown error')
+        // Best effort, deduped, secret-free; never throws and never holds the 500 back for long.
+        if (alertDeps) await alertRunFailure(alertDeps, 'sync_stalled', 'worker', error, syncSecretValues())
         return json({ error: 'Internal error' }, 500)
     }
 })

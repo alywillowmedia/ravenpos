@@ -266,7 +266,7 @@ Run `supabase projects list`. The marker must be on the project you mean (the te
 
 Apply the migrations when the shop is quiet: the last migration takes a brief exclusive lock on the `items` table and waits behind any long-running transaction.
 
-Then run `supabase migration list` (read-only) and confirm the ONLY files not yet applied are the twelve listed below. If an older migration shows as not applied, STOP and ask your developer (for example `20260827120000_employee_inventory_access.sql`).
+Then run `supabase migration list` (read-only) and confirm the ONLY files not yet applied are the thirteen listed below. If an older migration shows as not applied, STOP and ask your developer (for example `20260827120000_employee_inventory_access.sql`).
 
 ```bash
 supabase db push
@@ -286,8 +286,9 @@ It applies these files, in this order (all under `supabase/migrations`):
 10. `20261210128000_shopify_sync_settings_from_vault.sql` : reads the project address and the cron secret from Supabase Vault (release step 6)
 11. `20261210129000_shopify_other_vendor_guard_all_roles.sql` : every sync column is guarded for every role on other vendors' items; the adjust function accepts only the four known reasons
 12. `20261210130000_shopify_adjust_request_id.sql` : every count adjustment carries a request id, so a retry after a lost answer is never applied twice
+13. `20261210131000_shopify_sync_watchdog.sql` : the `sync_stalled` alert, the health read the scheduled check makes first, and housekeeping that reports what it gave up on
 
-`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these twelve files and nothing else. If it lists any other file, or fewer than twelve new ones, answer no and ask your developer.
+`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these thirteen files and nothing else. If it lists any other file, or fewer than thirteen new ones, answer no and ask your developer.
 
 Confirm: it finishes without an error. In the SQL editor, `select count(*) from shopify_outbox;` returns 0 and `select count(*) from shopify_config where is_active;` returns 0. If it stops with the duplicate-links message, go back to step 1a.
 

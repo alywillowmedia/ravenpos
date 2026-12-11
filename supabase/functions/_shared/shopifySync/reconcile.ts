@@ -1,4 +1,5 @@
 import { emailAlert } from './alerts.ts';
+import { alertExpiredChanges, runWatchdog } from './watchdog.ts';
 import { checkScopesOrPause, errorMessage, logError, makeAlerter, type Alerter, type WorkerDeps } from './worker.ts';
 
 export const BREAKER_LIMIT = 25;
@@ -205,10 +206,16 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
 
     const config = await deps.db.getConfig();
     if (!config) return { ...result, stopped: 'no_config' };
+
+    const alert = makeAlerter(deps);
+
+    // (0) The watchdog, first and before any Shopify call (so it works even when Shopify cannot be read):
+    // changes waiting too long raise sync_stalled; changes that gave up without an open alert are announced.
+    if (mode === 'scheduled') await runWatchdog(deps, alert);
+
     // (1) Scheduled runs do nothing while paused; admin previews and confirmations still run.
     if (mode === 'scheduled' && config.syncPaused) return { ...result, stopped: 'paused' };
 
-    const alert = makeAlerter(deps);
     const preview = mode === 'preview';
 
     // (2) Same scope check as the worker.
@@ -217,9 +224,11 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
     // (3) Bookkeeping, so a dead worker's in-flight row does not defer every apply. It runs in a preview too, so a
     // preview and the confirmation right after it read the same state (it only does what every worker claim does
     // anyway: requeue rows abandoned mid-send, and expire rows past the 12 hour retry window).
-    await deps.db.rpc('shopify_outbox_housekeeping');
+    // Rows it moves past the 12 hour retry window are announced (they used to expire quietly).
+    await alertExpiredChanges(await deps.db.rpc('shopify_outbox_housekeeping'), alert);
 
-    // (4) Read Shopify. Any failure here propagates: nothing is applied, nothing alerted, pause untouched.
+    // (4) Read Shopify. Any failure here propagates: nothing is applied and the pause is untouched; the entry point
+    // raises reconcile_failed for it, and the watchdog above has already raised sync_stalled if changes are stuck.
     const variants = await deps.shopify.listVariants(config.locationId);
     const levels: { inventory_item_id: string; available: number }[] = [];
     const updatedAtByInventoryItem = new Map<string, string | null>();

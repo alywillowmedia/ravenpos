@@ -4,7 +4,7 @@ import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { buildPauseParams } from '../../../lib/shopifySyncAdmin';
-import { checksMayHaveStopped, formatWhen } from '../../../lib/shopifySyncView';
+import { RESUME_NEEDS_ITEMS_TEXT, checksMayHaveStopped, formatWhen } from '../../../lib/shopifySyncView';
 import { plainServerText } from '../../../lib/shopifySyncText';
 import { ActionError, ConfirmDialog, Fact, Section } from './shared';
 import { scrollToResume, useNow, useSectionAction } from './sectionHelpers';
@@ -33,9 +33,14 @@ export function StatusSection({ sync }: { sync: ShopifySync }) {
             actions={
                 config ? (
                     paused ? (
-                        <Button onClick={scrollToResume} disabled={act.anyBusy || status?.enabled === 0} title={status?.enabled === 0 ? 'Enable items first' : undefined}>
-                            Resume sync
-                        </Button>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                            {status?.enabled === 0 && (
+                                <span className="text-xs text-[var(--color-muted)]">{RESUME_NEEDS_ITEMS_TEXT}</span>
+                            )}
+                            <Button onClick={scrollToResume} disabled={act.anyBusy || status?.enabled === 0} title={status?.enabled === 0 ? RESUME_NEEDS_ITEMS_TEXT : undefined}>
+                                Resume sync
+                            </Button>
+                        </div>
                     ) : (
                         <Button variant="secondary" onClick={() => setAsking(true)} disabled={act.anyBusy}>
                             Pause sync

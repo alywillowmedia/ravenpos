@@ -2,13 +2,21 @@ import type { SyncDb } from './types.ts';
 
 export type AlertDeps = { db: SyncDb; sendEmail: (subject: string, text: string) => Promise<void> };
 
+/** A plain first line for e-mails whose kind name alone does not say what to do. */
+export const ALERT_EMAIL_INTRO: Record<string, string> = {
+    sync_stalled:
+        'The Shopify sync may have stopped: changes made in RavenPOS are not reaching Shopify. Open Shopify setup in RavenPOS (Integrations) and tell your developer.',
+};
+
 /**
  * Sends the alert email only: no row is inserted, no dedupe lookup. For alerts whose row was already
  * written in SQL (e.g. set_shopify_sync_paused). Never throws.
  */
 export async function emailAlert(deps: AlertDeps, kind: string, detail: Record<string, unknown>): Promise<void> {
     try {
-        await deps.sendEmail(`RavenPOS Shopify sync: ${kind}`, `${kind}\n\n${JSON.stringify(detail, null, 2)}`);
+        const intro = ALERT_EMAIL_INTRO[kind];
+        const body = intro ? `${kind}\n\n${intro}\n\n${JSON.stringify(detail, null, 2)}` : `${kind}\n\n${JSON.stringify(detail, null, 2)}`;
+        await deps.sendEmail(`RavenPOS Shopify sync: ${kind}`, body);
     } catch (e) {
         console.error('shopify alert email failed:', e instanceof Error ? e.message : 'unknown error');
     }

@@ -225,6 +225,7 @@ const ALERT_WORDS: Record<string, string> = {
     scope_check_failed: 'Shopify access needs attention',
     variant_missing: 'Linked products were not found in Shopify',
     reconcile_failed: 'Checking counts against Shopify failed',
+    sync_stalled: 'Changes are not reaching Shopify',
 };
 export function alertKindText(kind: string): string {
     return ALERT_WORDS[kind] ?? kind.replace(/_/g, ' ');
@@ -461,6 +462,23 @@ export function checksMayHaveStopped(status: SyncStatus | null, nowMs: number): 
     const last = Date.parse(status.last_reconcile_run_at);
     return Number.isNaN(last) || nowMs - last > CHECK_STALE_MINUTES * 60_000;
 }
+
+/**
+ * The admin-wide banner: at least one item has sync on, sync is not paused, and the scheduled checks look stopped
+ * (checksMayHaveStopped). It catches what no alert can: the scheduled jobs not running at all.
+ */
+export function showSyncStoppedBanner(status: SyncStatus | null, nowMs: number): boolean {
+    return !!status && status.enabled > 0 && checksMayHaveStopped(status, nowMs);
+}
+
+/** How often the admin-wide banner reads the status (never more often). */
+export const SYNC_BANNER_REFRESH_MS = 5 * 60_000;
+
+export const SYNC_STOPPED_BANNER_TEXT = 'Shopify sync may have stopped.';
+export const SYNC_STOPPED_BANNER_LINK = 'Open Shopify setup.';
+
+/** Shown next to the disabled "Resume sync" button when no item has sync on yet. */
+export const RESUME_NEEDS_ITEMS_TEXT = 'Turn sync on for at least one item first: Rollout, "Enable a pilot".';
 
 /** The reversal preview split by whether the item has sync on (both counts move) or not (only Shopify moves). */
 export function reversalSummary(rows: ReversalRow[]) {

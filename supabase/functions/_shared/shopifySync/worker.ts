@@ -1,4 +1,5 @@
 import { emailAlert, raiseAlert, type AlertDeps } from './alerts.ts';
+import { alertExpiredChanges } from './watchdog.ts';
 import type { ShopifyClient } from './client.ts';
 import {
     ShopifyDefinitiveError,
@@ -124,6 +125,14 @@ export async function runWorker(deps: WorkerDeps): Promise<WorkerResult> {
     }
 
     if (!(await checkScopesOrPause(deps, alert))) return { ...result, skipped: 'scope' };
+
+    // Housekeeping (claim runs it too) here first, so rows it moves past the 12 hour retry window are
+    // announced instead of expiring quietly. A failure only costs the announcement: claim still runs it.
+    try {
+        await alertExpiredChanges(await deps.db.rpc('shopify_outbox_housekeeping'), alert);
+    } catch (e) {
+        logError('housekeeping before the first claim failed', e);
+    }
 
     // Hands an unsent claim back so it is not stranded as `sending` (which the database
     // would later requeue with the unknown-outcome flag although nothing was sent).
