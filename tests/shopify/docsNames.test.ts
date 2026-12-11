@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { BREAKER_LIMIT } from '../../supabase/functions/_shared/shopifySync/reconcile.ts';
-import { ALLOWED_SCOPES } from '../../supabase/functions/_shared/shopifySync/types.ts';
+import { ALLOWED_SCOPES, SHOPIFY_API_VERSION } from '../../supabase/functions/_shared/shopifySync/types.ts';
 import { MAX_REVERSAL_SPAN_DAYS, PILOT_SIZE, RESTORE_WAIT_MINUTES } from '../../src/lib/shopifySyncAdmin';
 import { CHECK_STALE_MINUTES, STAGE_TITLES } from '../../src/lib/shopifySyncView';
 
@@ -85,6 +85,10 @@ const UI_LABELS = [
     'Checks against Shopify may have stopped',
     'Could not reach the sync service',
     'Shopify has not given RavenPOS the access it needs',
+    // The warning line on every admin page, and the reason next to a disabled "Resume sync"
+    'Shopify sync may have stopped.',
+    'Open Shopify setup.',
+    'Turn sync on for at least one item first',
     // Alert wording, recovery point kinds, activity wording
     'Sync was paused',
     'A change could not be delivered to Shopify',
@@ -93,6 +97,7 @@ const UI_LABELS = [
     'Shopify access needs attention',
     'Linked products were not found in Shopify',
     'Checking counts against Shopify failed',
+    'Changes are not reaching Shopify',
     'Saved from the setup steps',
     'Saved automatically before enabling items',
     'Saved automatically before a restore',
@@ -112,6 +117,7 @@ const SERVER_MESSAGES = [
     'This endpoint has been retired',
     'Resolve the duplicates first.',
     'Preview is out of date',
+    'This item has changes that have not reached Shopify yet. Resolve them on the Shopify setup page before deleting.',
 ];
 
 // Names that are data or generic words, not code: allowed in backticks without being found in the code.
@@ -501,6 +507,20 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
             expect(listed).toEqual(files);
         });
 
+        it('the health function, the stall alert and the API version are named as the code has them', () => {
+            expect(definedFunctions.has('shopify_sync_health')).toBe(true);
+            expect(DOC).toContain('`shopify_sync_health()`');
+            expect(DOC).toContain('| "Changes are not reaching Shopify" | `sync_stalled` |');
+            expect(DOC).toContain(`\`${SHOPIFY_API_VERSION}\``);
+            expect(DOC).toContain('3.14.0');
+            expect(DOC).not.toContain('<RELEASE-VERSION>');
+            const files = readdirSync(join(ROOT, 'supabase', 'migrations')).filter((f) => f.startsWith('20261210'));
+            const words = ['', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'];
+            const n = words[files.length];
+            expect(DOC).toContain(`the ${n} listed below`);
+            expect(DOC).toContain(`exactly these ${n} files and nothing else. If it lists any other file, or fewer than ${n} new ones`);
+        });
+
         it('the four allowed scopes are named, and write_products is only named as not granted', () => {
             for (const s of ALLOWED_SCOPES) expect(DOC.includes(`\`${s}\``), s).toBe(true);
             expect(ALLOWED_SCOPES).toHaveLength(4);
@@ -508,11 +528,15 @@ describe('docs/SHOPIFY_SYNC.md names', () => {
         });
 
         it('every alert kind the database allows is explained, and no other is', () => {
-            const migration = readFileSync(join(ROOT, 'supabase', 'migrations', '20261210124500_shopify_alert_kinds.sql'), 'utf8');
-            const check = /CHECK \(kind IN \(([^)]+)\)\)/.exec(migration);
-            expect(check).not.toBeNull();
-            const kinds = [...(check as RegExpExecArray)[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
-            expect(kinds).toHaveLength(7);
+            // The latest definition of the kind constraint wins: read every migration that sets it, in order.
+            const files = readdirSync(join(ROOT, 'supabase', 'migrations')).filter((f) => f.startsWith('20261210')).sort();
+            const checks = files
+                .map((f) => /ADD CONSTRAINT shopify_sync_alerts_kind_check\s+CHECK \(kind IN \(([^)]+)\)\)/.exec(readFileSync(join(ROOT, 'supabase', 'migrations', f), 'utf8')))
+                .filter((m): m is RegExpExecArray => m !== null);
+            expect(checks.length).toBeGreaterThan(0);
+            const kinds = [...checks[checks.length - 1][1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]);
+            expect(kinds).toHaveLength(8);
+            expect(kinds).toContain('sync_stalled');
             for (const k of kinds) expect(DOC.includes(`| \`${k}\` |`), `alert kind ${k} has a row`).toBe(true);
             const rows = [...DOC.matchAll(/\| "[^"]+" \| `([a-z_]+)` \|/g)].map((m) => m[1]);
             expect(rows.sort()).toEqual([...kinds].sort());
