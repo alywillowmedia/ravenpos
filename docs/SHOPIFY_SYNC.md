@@ -442,11 +442,11 @@ How to check each register:
 - **Desktop app (installed build):** it updates itself. In the app menu choose File, "Check for Updates" (shortcut Ctrl+Shift+U, Cmd+Shift+U on a Mac). It says "You are running the latest version of RavenPOS." or offers the new version and asks you to restart. After restarting, see the version number below.
 - **Desktop app (portable build):** it does **not** update itself. Replace the program by hand.
 - **Browser register:** reload the page (hold Shift while reloading).
-- **The version number a register is running:** in the sidebar open "What's new". The heading shows "Version" and the number of the **newest release note** in that build. That is the build's version only if the release added its note. It must show the release version for this feature: `<RELEASE-VERSION>`. If the release has no note, this check proves nothing: ask your developer how to check each register another way.
+- **The version number a register is running:** in the sidebar open "What's new". The heading shows "Version" and the number of the **newest release note** in that build. This release adds its note, so a register running it shows **3.14.0** (What's new shows 3.14.0, with the note "Alywillow counts stay in step with Shopify" for admins). A register that still shows 3.13.0 or older has not updated.
 
 (There is no Help or About menu in the desktop app. The "What's new" panel is the only place the number is shown.)
 
-Confirm: write down each register, its version and the time you checked. Do not go on to stage 5 until every register shows `<RELEASE-VERSION>` or newer.
+Confirm: write down each register, its version and the time you checked. Do not go on to stage 5 until every register shows 3.14.0 or newer.
 
 #### Release step 8. Confirm the page is empty
 
@@ -933,7 +933,7 @@ If any of these fails the page shows an error and the sync stops; nothing is app
 - **Reverse and Restore** only act on what is in the preview or the recovery point.
 - **Only one store and one location.** Other vendors and other stores are out of scope on purpose.
 - **Not built:** creating RavenPOS items for Shopify products that have no match (design stage 7). The page never creates, hides or deletes items.
-- **Decided but outside this feature:** the version number for the release (`<RELEASE-VERSION>`) and its "What's new" note are set when the release is cut.
+- **Release:** 3.14.0; its "What's new" note is in `src/lib/whatsNew.ts`.
 
 ---
 

@@ -15,6 +15,33 @@ export interface WhatsNewRelease {
 
 export const RELEASES: WhatsNewRelease[] = [
     {
+        version: '3.14.0',
+        notes: {
+            admin: [
+                {
+                    title: 'Alywillow counts stay in step with Shopify',
+                    body: "Alywillow's item counts can now sync both ways with its Shopify store: a sale or count change in RavenPOS updates Shopify, and an online order updates RavenPOS. Set it up and turn it on step by step from the new Shopify setup page under Integrations. Nothing syncs until you turn it on there.",
+                },
+                {
+                    title: 'A warning if the sync stops',
+                    body: 'If counts stop reaching Shopify, you get an email and a notice at the top of every admin page with a link to Shopify setup.',
+                },
+            ],
+            employee: [
+                {
+                    title: 'Alywillow items that sync with Shopify',
+                    body: 'Alywillow items that sync with Shopify can be sold even when the count shows zero, because the count may be behind an online order. To change their count, type the amount to add or take away in "Adjust by" (for example -2) instead of typing a new total.',
+                },
+            ],
+            vendor: [
+                {
+                    title: 'Counts for items synced with Shopify',
+                    body: 'If your items sync with your Shopify store, change a count by typing the amount to add or take away in "Adjust by" (for example -2) instead of a new total. Other items work as before.',
+                },
+            ],
+        },
+    },
+    {
         version: '3.13.0',
         notes: {
             admin: [
