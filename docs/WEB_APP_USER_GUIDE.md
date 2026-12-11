@@ -126,6 +126,17 @@ This guide covers the most common RavenPOS workflows from actual app behavior.
 - **Gift Card** button: sell a new gift card.
 - **Monitor** button: open customer-facing display screen.
 
+### 3.7 Shopify inventory sync (Alywillow items)
+
+Counts for the Alywillow vendor's items can be kept in step with its Shopify store. Open **Shopify setup** (Store group in the sidebar) to see the **Shopify sync** page: status, alerts, the rollout steps, the queue of changes on their way to Shopify, and the undo tools. Only admins can open it.
+
+Short rules while an item has sync on:
+1. Do stock counts and receiving in Shopify. In RavenPOS use **Adjust by** (a plus or minus amount); a total cannot be typed over a synced item.
+2. The item can still be sold when the count shows zero. The register warns, and the count goes below zero until it is corrected.
+3. The vendor on a synced item cannot be changed. Other vendors' items are not affected.
+
+Setting it up, switching it on, stopping it and fixing problems are covered step by step in `docs/SHOPIFY_SYNC.md`. The old Shopify import, force sync and per-item sync switch no longer exist.
+
 ## 4. Vendor Workflows
 
 ### 4.1 First login and account basics

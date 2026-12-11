@@ -64,10 +64,9 @@ Before the tracked changelog began in v0.1.1, the following core systems were es
 *   **Time Tracking:** Monitor employee hours and shift history for payroll.
 
 ### 5. Integrations & Sync
-*   **Shopify Integration:**
-    *   **Import:** Pull products directly from existing Shopify stores.
-    *   **Two-Way Sync:** Automatic synchronization of sales and inventory quantities between RavenPOS and Shopify.
-    *   **Force Sync:** Manual override to resolve discrepancies.
+*   **Shopify Integration (Alywillow only):**
+    *   **Two-Way Inventory Sync:** Counts for the Alywillow vendor's items are kept in step with its Shopify store by a server-side queue, webhooks and a check every 15 minutes. Products are never created, edited or deleted, and other vendors are untouched.
+    *   **Staged Rollout:** An admin page connects the store, previews and links items, enables a pilot, and can pause, reverse changes or restore a recovery point. See `docs/SHOPIFY_SYNC.md`.
 *   **Stripe:** Integrated payment processing (currently simulated environment).
 
 ### 6. Public Storefront

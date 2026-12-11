@@ -18,7 +18,7 @@ Core stack:
 - Frontend: React + TypeScript + Vite
 - Backend: Supabase (Postgres, Auth, Storage, Edge Functions)
 - Payments: Stripe Terminal + Stripe refunds
-- Commerce sync: Shopify bi-directional inventory sync
+- Commerce sync: server-side Shopify inventory sync for one vendor (Alywillow); see `docs/SHOPIFY_SYNC.md`
 - Email: Resend-backed edge functions for receipts/invoices/refunds/campaigns
 
 ## 2. Portals, Roles, and Route Surfaces
@@ -228,13 +228,12 @@ Core stack:
 ## 16. Integrations
 
 ### Shopify
-- Setup wizard for store, location, webhook secret, and import consignor naming.
-- Product import from Shopify into RavenPOS.
-- Force quantity sync from Shopify.
-- Push quantity changes from RavenPOS to Shopify on sale/edit/refund restock.
-- Webhook receiver for Shopify inventory updates.
-- Loop-prevention via `last_sync_source` and `last_synced_at`.
-- Sync logging table for audit/troubleshooting.
+- Inventory counts only, for the Alywillow vendor only. Names, prices, images, orders and every other vendor are untouched, and the sync never creates, edits or deletes a Shopify product or a RavenPOS item.
+- Every quantity change on a synced item is written to a database queue and delivered to Shopify in the background with retries (no browser involved). Shopify changes arrive by webhook, and a check every 15 minutes corrects drift.
+- Admin page "Shopify sync" (`/admin/shopify-setup`): connect the store, preview the link, save recovery points, link items, enable a pilot, resume, enable the rest, queue handling, reversal and restore, alerts by page and e-mail.
+- Synced items are changed by adjustments (sale, refund, "Adjust by") rather than typed totals, and can be sold when the count shows zero.
+- The old import, force-sync and per-item sync toggle are gone. The old function names remain as retired stubs for registers that have not updated.
+- Full description, rollout runbook, undo procedures and troubleshooting: `docs/SHOPIFY_SYNC.md`.
 
 ### Stripe
 - Stripe Terminal payment intents, reader registration, capture/cancel/detail actions.
@@ -306,6 +305,10 @@ Primary tables actively used in runtime logic:
 - `chat_thread_members`
 - `chat_messages`
 - `shopify_config`
+- `shopify_outbox`
+- `shopify_webhook_events`
+- `shopify_sync_snapshots`
+- `shopify_sync_alerts`
 - `sync_log`
 - `email_templates`
 - `email_campaign_sends`
@@ -331,11 +334,11 @@ Primary tables actively used in runtime logic:
 - `verify-device-token`
 - `stripe-terminal`
 - `process-stripe-refund`
-- `import-shopify-products`
-- `force-sync-from-shopify`
-- `push-to-shopify`
+- `shopify-sync-admin`
+- `shopify-sync-worker`
+- `shopify-reconcile`
 - `shopify-webhook`
-- `get-shopify-locations`
+- Retired stubs (kept for old registers): `import-shopify-products`, `force-sync-from-shopify`, `push-to-shopify`, `get-shopify-locations`
 - `send-receipt-email`
 - `send-refund-receipt-email`
 - `send-invoice-email`
@@ -362,6 +365,6 @@ Start here for fast system understanding:
 - Payout engine: `src/hooks/usePayouts.ts`
 - Messaging engine: `src/hooks/useMessaging.ts`
 - Public storefront data flow: `src/hooks/usePublicInventory.ts`
-- Shopify pipeline: `src/components/integrations/ShopifySync.tsx` + `supabase/functions/*shopify*`
+- Shopify pipeline: `src/pages/ShopifySetup.tsx` + `supabase/functions/shopify-*` + `supabase/functions/_shared/shopifySync/` (see `docs/SHOPIFY_SYNC.md`)
 - Printer/electron runtime: `electron/main.cjs`, `electron/printing.cjs`, `src/lib/printReceipt.ts`
 
