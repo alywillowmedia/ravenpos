@@ -5,7 +5,7 @@
 import { emailAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
-import { ensureInventoryWebhook, runReconcile, type ReconcileDeps } from './reconcile.ts';
+import { ensureInventoryWebhook, PreviewOutOfDateError, runReconcile, type ReconcileDeps } from './reconcile.ts';
 import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, normalizeStoreName, type SyncConfig, type SyncDb } from './types.ts';
 
 /** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
@@ -171,7 +171,8 @@ function isoDateTime(params: Record<string, unknown>, key: string): { text: stri
 export type Parsed =
     | { action: 'locations'; storeName: string }
     | { action: 'save_config'; storeName: string; locationId: string; locationName: string }
-    | { action: 'link_preview' | 'snapshot' | 'resume_preview' | 'resume_confirm' | 'status' }
+    | { action: 'link_preview' | 'snapshot' | 'resume_preview' | 'status' }
+    | { action: 'resume_confirm'; previewHash: string }
     | { action: 'link'; batchId: string; previewHash: string }
     | { action: 'enable_items'; itemIds: string[] }
     | { action: 'pause'; reason: string }
@@ -199,9 +200,14 @@ export function validateAdminRequest(action: unknown, params: Record<string, unk
         case 'link_preview':
         case 'snapshot':
         case 'resume_preview':
-        case 'resume_confirm':
         case 'status':
             return { action: action as 'link_preview' };
+        case 'resume_confirm': {
+            // The fingerprint the preview returned: the confirmed run applies only what that preview showed.
+            const hash = params.previewHash;
+            if (typeof hash !== 'string' || !SHA256_HEX.test(hash)) fail('previewHash must be a SHA-256 hex string');
+            return { action: 'resume_confirm', previewHash: hash };
+        }
         case 'link': {
             const hash = params.previewHash;
             if (typeof hash !== 'string' || !SHA256_HEX.test(hash)) fail('previewHash must be a SHA-256 hex string');
@@ -339,7 +345,12 @@ async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
         case 'resume_preview':
             return runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'preview');
         case 'resume_confirm':
-            return runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'confirmed');
+            try {
+                return await runReconcile(deps.reconcileDeps(await requireConfig(deps)), 'confirmed', { previewHash: req.previewHash });
+            } catch (e) {
+                if (e instanceof PreviewOutOfDateError) throw new AdminActionError('Preview is out of date \u2014 preview again');
+                throw e;
+            }
         case 'retry_outbox':
             await requireOwnedOutboxRow(deps, req.id);
             await deps.db.rpc('retry_shopify_outbox', { p_id: req.id });
@@ -559,12 +570,14 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
 
 type SentRow = { id: string; item_id: string | null; delta: number; sent_at: string; reason: string | null };
 
+export type ReversalPreviewRow = { id: string; itemId: string; sku: string; name: string; delta: number; sentAt: string; reason: string | null; syncEnabled: boolean };
+
 async function reversalPreview(deps: AdminDeps, req: { from: string; to: string; itemId: string | null }) {
     const config = await requireConfig(deps);
-    const items = await deps.db.select<{ id: string; sku: string | null; name: string | null }>(
+    const items = await deps.db.select<{ id: string; sku: string | null; name: string | null; sync_enabled: boolean | null }>(
         'items',
         { eq: req.itemId ? { consignor_id: config.consignorId, id: req.itemId } : { consignor_id: config.consignorId } },
-        'id, sku, name',
+        'id, sku, name, sync_enabled',
     );
     const itemById = new Map(items.map((i) => [i.id, i]));
 
@@ -581,7 +594,7 @@ async function reversalPreview(deps: AdminDeps, req: { from: string; to: string;
     sent.sort((a, b) => (a.sent_at < b.sent_at ? -1 : a.sent_at > b.sent_at ? 1 : a.id < b.id ? -1 : 1));
 
     // A row counts as reversed when a non-voided row points at it: the rule queue_shopify_reversal uses.
-    const rows: { id: string; itemId: string; sku: string; name: string; delta: number; sentAt: string; reason: string | null }[] = [];
+    const rows: ReversalPreviewRow[] = [];
     let truncated = false;
     for (const block of chunks(sent)) {
         const reversals = await deps.db.select<{ reverses_outbox_id: string; status: string }>(
@@ -597,7 +610,7 @@ async function reversalPreview(deps: AdminDeps, req: { from: string; to: string;
                 break;
             }
             const item = itemById.get(r.item_id);
-            rows.push({ id: r.id, itemId: r.item_id, sku: item?.sku ?? '', name: item?.name ?? '', delta: r.delta, sentAt: r.sent_at, reason: r.reason });
+            rows.push({ id: r.id, itemId: r.item_id, sku: item?.sku ?? '', name: item?.name ?? '', delta: r.delta, sentAt: r.sent_at, reason: r.reason, syncEnabled: item?.sync_enabled === true });
         }
         if (truncated) break;
     }

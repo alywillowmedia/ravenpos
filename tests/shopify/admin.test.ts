@@ -297,6 +297,10 @@ describe('input validation rejects before any database or Shopify call', () => {
         ['restore voidPending string', 'restore', withOverride(['batchId'], { voidPending: 'true' })],
         ['restore voidPending missing', 'restore', pick('batchId')],
         ['restore batchId bad', 'restore', withOverride(['voidPending'], { batchId: 'x' })],
+        ['resume_confirm hash missing', 'resume_confirm', {}],
+        ['resume_confirm hash short', 'resume_confirm', { previewHash: 'abc' }],
+        ['resume_confirm hash upper-case', 'resume_confirm', { previewHash: 'A'.repeat(64) }],
+        ['resume_confirm hash not a string', 'resume_confirm', { previewHash: 5 }],
         ['acknowledge_alerts empty', 'acknowledge_alerts', { ids: [] }],
         ['acknowledge_alerts 201 ids', 'acknowledge_alerts', { ids: Array.from({ length: 201 }, (_, i) => id(i + 1)) }],
         ['acknowledge_alerts not an array', 'acknowledge_alerts', { ids: id(1) }],
@@ -974,25 +978,45 @@ describe('resume, status and outbox repair', () => {
         expect(t.calls('apply_shopify_inventory_level')).toEqual([]);
     });
 
-    it('resume_confirm runs confirmed mode: applies corrections, then unpauses', async () => {
-        const t = setup({
-            variants: [variant(1)],
+    const oneCandidate = { item_id: id(1), sku: 'SKU1', name: 'n', shopify_inventory_item_id: 'inv1', ravenpos_quantity: 1, shopify_available: 9, undelivered: 0, expected: 9, busy: false, missing_in_shopify: false };
+    const resumeSetup = (candidates: unknown[] = [oneCandidate]) =>
+        setup({
+            variants: [variant(1, { inventoryItemId: 'inv1' })],
             rpc: (fn) => {
-                if (fn === 'shopify_reconcile_candidates') {
-                    return [{ item_id: id(1), sku: 'SKU1', name: 'n', shopify_inventory_item_id: 'inv1', ravenpos_quantity: 1, shopify_available: 9, undelivered: 0, expected: 9, busy: false, missing_in_shopify: false }];
-                }
+                if (fn === 'shopify_reconcile_candidates') return candidates;
                 if (fn === 'apply_shopify_inventory_level') return { outcome: 'applied' };
             },
         });
-        const res = (await run(t, 'resume_confirm')) as { applied: number };
+
+    it('resume_preview returns a fingerprint of the corrections', async () => {
+        const res = (await run(resumeSetup(), 'resume_preview')) as { previewHash: string };
+        expect(res.previewHash).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it('resume_confirm with the previewed fingerprint applies the corrections, then unpauses', async () => {
+        const { previewHash } = (await run(resumeSetup(), 'resume_preview')) as { previewHash: string };
+        const t = resumeSetup();
+        const res = (await run(t, 'resume_confirm', { previewHash })) as { applied: number };
         expect(res.applied).toBe(1);
         expect(t.calls('set_shopify_sync_paused').map((c) => c.args)).toEqual([{ p_paused: false, p_reason: null }]);
+    });
+
+    it('resume_confirm with a stale fingerprint is refused: nothing applied, still paused, no alert', async () => {
+        const { previewHash } = (await run(resumeSetup(), 'resume_preview')) as { previewHash: string };
+        const t = resumeSetup([{ ...oneCandidate, ravenpos_quantity: 4 }]);
+        const err = await adminError(run(t, 'resume_confirm', { previewHash }));
+        expect(err.message).toBe('Preview is out of date \u2014 preview again');
+        expect(err.status).toBe(400);
+        expect(t.calls('apply_shopify_inventory_level')).toEqual([]);
+        expect(t.calls('set_shopify_sync_paused')).toEqual([]);
+        expect(t.inserts).toEqual([]);
+        expect(t.emails).toEqual([]);
     });
 
     it('resume needs a configuration', async () => {
         const t = setup({ config: null });
         await adminError(run(t, 'resume_preview'));
-        await adminError(run(t, 'resume_confirm'));
+        await adminError(run(t, 'resume_confirm', { previewHash: 'a'.repeat(64) }));
     });
 
     it('status asks as the calling admin (the RPC checks is_admin) and returns the result, stranded count included', async () => {
@@ -1086,7 +1110,7 @@ describe('reversal_preview and reversal_confirm', () => {
     it('lists sent rows in range of the configured vendor, minus rows that already have a non-voided reversal', async () => {
         const t = setup({
             tables: {
-                items: [item(1), item(2), item(50, { consignor_id: id(555) })],
+                items: [item(1, { sync_enabled: true }), item(2), item(50, { consignor_id: id(555) })],
                 shopify_outbox: [
                     sent(101, 1), // plain
                     sent(102, 1), // already reversed
@@ -1104,6 +1128,7 @@ describe('reversal_preview and reversal_confirm', () => {
         expect(res.rows.map((r) => r.id)).toEqual([id(101), id(103), id(107)]);
         expect(res.rows[0].sku).toBe('SKU1');
         expect(res.truncated).toBe(false);
+        expect(res.rows.map((r) => (r as { syncEnabled?: boolean }).syncEnabled)).toEqual([true, true, false]);
         for (const s of t.selects.filter((x) => x.table === 'items')) expect(s.q.eq?.consignor_id).toBe(ALYWILLOW_CONSIGNOR_ID);
     });
 

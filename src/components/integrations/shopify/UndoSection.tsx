@@ -12,7 +12,7 @@ import {
     buildRestoreParams,
     type AdminActionResult,
 } from '../../../lib/shopifySyncAdmin';
-import { formatChange, formatWhen, restoreGate, snapshotNoteText } from '../../../lib/shopifySyncView';
+import { formatChange, formatWhen, restoreGate, reversalSummary, snapshotKindText } from '../../../lib/shopifySyncView';
 import { ActionError, ConfirmDialog, Notice, Section } from './shared';
 import { itemLabel, useNow, useSectionAction } from './sectionHelpers';
 
@@ -27,17 +27,19 @@ function ReversalPart({ sync }: { sync: ShopifySync }) {
     const act = useSectionAction(sync);
     const [from, setFrom] = useState(() => toInput(new Date(Date.now() - 24 * 60 * 60 * 1000)));
     const [to, setTo] = useState(() => toInput(new Date()));
-    const [preview, setPreview] = useState<ReversalPreview | null>(null);
+    // The range is kept with the preview: the dialog shows the range that was previewed, and editing either date clears it.
+    const [preview, setPreview] = useState<{ data: ReversalPreview; from: string; to: string } | null>(null);
     const [done, setDone] = useState<{ result: ReversalDone; previewed: number } | null>(null);
     const [asking, setAsking] = useState(false);
 
-    const rows = preview?.rows ?? [];
+    const rows = preview?.data.rows ?? [];
     const net = rows.reduce((sum, r) => sum + r.delta, 0);
+    const summary = reversalSummary(rows);
 
     const loadPreview = async () => {
         setDone(null);
         const { data } = await act.run('reversal_preview', () => buildReversalPreviewParams(from, to));
-        setPreview(data ?? null);
+        setPreview(data ? { data, from, to } : null);
     };
 
     const confirm = async () => {
@@ -56,11 +58,20 @@ function ReversalPart({ sync }: { sync: ShopifySync }) {
             <h3 className="text-base font-semibold text-[var(--color-foreground)]">Reverse changes already sent to Shopify</h3>
             <p className="mt-1 text-sm text-[var(--color-muted)]">
                 Pick a time range (up to {MAX_REVERSAL_SPAN_DAYS} days). You will see every change sent in that range before anything is queued. Each reversal is sent to Shopify as an opposite
-                adjustment; the RavenPOS count is not changed.
+                adjustment. For items with sync on, RavenPOS follows Shopify&rsquo;s new count, so the RavenPOS count moves too. For items with sync off, only Shopify changes and the RavenPOS
+                count is kept.
             </p>
             <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Input label="From" type="datetime-local" value={from} onChange={(e) => setFrom(e.target.value)} />
-                <Input label="To" type="datetime-local" value={to} onChange={(e) => setTo(e.target.value)} />
+                <Input label="From" type="datetime-local" value={from} onChange={(e) => {
+                        setFrom(e.target.value);
+                        setPreview(null);
+                    }}
+                />
+                <Input label="To" type="datetime-local" value={to} onChange={(e) => {
+                        setTo(e.target.value);
+                        setPreview(null);
+                    }}
+                />
             </div>
             <div className="mt-3 flex flex-wrap gap-2">
                 <Button variant="secondary" onClick={() => void loadPreview()} disabled={act.anyBusy} isLoading={act.pending === 'reversal_preview'}>
@@ -74,9 +85,17 @@ function ReversalPart({ sync }: { sync: ShopifySync }) {
             {preview && (
                 <div className="mt-3">
                     <p className="text-sm font-medium text-[var(--color-foreground)]">
-                        {rows.length} changes found, adding up to {formatChange(net)}.
+                        {rows.length} changes found between {formatWhen(preview.from)} and {formatWhen(preview.to)}, adding up to {formatChange(net)}.
                     </p>
-                    {preview.truncated && (
+                    <ul className="mt-1 text-sm text-[var(--color-muted)]">
+                        <li>
+                            Items with sync on: {summary.syncOn.count} changes ({formatChange(summary.syncOn.net)}). Both the Shopify count and the RavenPOS count change.
+                        </li>
+                        <li>
+                            Items with sync off: {summary.syncOff.count} changes ({formatChange(summary.syncOff.net)}). Only the Shopify count changes.
+                        </li>
+                    </ul>
+                    {preview.data.truncated && (
                         <Notice tone="warning">Only the first {rows.length} changes are listed. Reversing now covers just these; choose a shorter range to see the rest.</Notice>
                     )}
                     {rows.length > 0 && (
@@ -85,7 +104,7 @@ function ReversalPart({ sync }: { sync: ShopifySync }) {
                                 <li key={r.id} className="px-3 py-2 text-sm">
                                     <span className="font-medium text-[var(--color-foreground)]">{itemLabel(r)}</span>
                                     <span className="block text-[var(--color-muted)]">
-                                        {formatChange(r.delta)} sent {formatWhen(r.sentAt)}
+                                        {formatChange(r.delta)} sent {formatWhen(r.sentAt)}. {r.syncEnabled ? 'Sync on: RavenPOS changes too.' : 'Sync off: only Shopify changes.'}
                                     </span>
                                 </li>
                             ))}
@@ -115,9 +134,10 @@ function ReversalPart({ sync }: { sync: ShopifySync }) {
                 isOpen={asking}
                 title="Reverse changes"
                 lines={[
-                    `${rows.length} changes sent between ${formatWhen(preview ? from : null)} and ${formatWhen(preview ? to : null)} will be reversed.`,
+                    `${rows.length} changes sent between ${formatWhen(preview?.from ?? null)} and ${formatWhen(preview?.to ?? null)} will be reversed.`,
                     `They add up to ${formatChange(net)}, so Shopify will receive ${formatChange(-net)} in total.`,
-                    'The RavenPOS count is not changed.',
+                    `${summary.syncOn.count} are for items with sync on: Shopify changes, and RavenPOS follows Shopify's new count, so the RavenPOS count moves too.`,
+                    `${summary.syncOff.count} are for items with sync off: only Shopify changes. The RavenPOS count is kept.`,
                 ]}
                 confirmLabel={`Reverse ${rows.length} changes`}
                 onConfirm={() => void confirm()}
@@ -145,10 +165,11 @@ function RestorePart({ sync }: { sync: ShopifySync }) {
 
     const gate = restoreGate(sync.status, now);
     const batches = sync.snapshots;
+    // Only a point that is in the list right now can be restored; the id sent is the id of that point.
     const chosen = batches.find((b) => b.batchId === batchId) ?? null;
 
     const restore = async () => {
-        const { data } = await act.run('restore', () => buildRestoreParams(batchId, voidPending, typed));
+        const { data } = await act.run('restore', () => buildRestoreParams(chosen?.batchId ?? '', voidPending, typed));
         if (data) {
             setDone(data);
             setAsking(false);
@@ -174,7 +195,7 @@ function RestorePart({ sync }: { sync: ShopifySync }) {
                     value={batchId}
                     onChange={(e) => setBatchId(e.target.value)}
                     placeholder="Choose a recovery point"
-                    options={batches.map((b) => ({ value: b.batchId, label: `${formatWhen(b.createdAt)}: ${snapshotNoteText(b.note)} (${b.items} items)` }))}
+                    options={batches.map((b) => ({ value: b.batchId, label: `${formatWhen(b.createdAt)}: ${snapshotKindText(b.kind)} (${b.items} items)` }))}
                 />
             </div>
             <label className="mt-3 flex items-start gap-2 text-sm text-[var(--color-foreground)]">
@@ -182,7 +203,7 @@ function RestorePart({ sync }: { sync: ShopifySync }) {
                 <span>Also discard changes that have not reached Shopify yet (made since the recovery point).</span>
             </label>
             <div className="mt-3">
-                <Button variant="danger" onClick={() => setAsking(true)} disabled={act.anyBusy || !gate.allowed || batchId === ''}>
+                <Button variant="danger" onClick={() => setAsking(true)} disabled={act.anyBusy || !gate.allowed || chosen === null}>
                     Restore this recovery point
                 </Button>
             </div>
@@ -207,7 +228,9 @@ function RestorePart({ sync }: { sync: ShopifySync }) {
                 lines={[
                     chosen ? `Items go back to the recovery point saved ${formatWhen(chosen.createdAt)} (${chosen.items} items).` : 'No recovery point chosen.',
                     chosen ? `Recovery point: ${chosen.batchId}` : '',
-                    voidPending ? 'Changes that have not reached Shopify yet will be discarded.' : 'Changes that have not reached Shopify yet will be kept.',
+                    voidPending
+                        ? 'Changes that have not reached Shopify yet (made since the recovery point) will be discarded. Changes discarded after the recovery point that the point lists will be brought back and sent to Shopify when sync resumes.'
+                        : 'Changes that have not reached Shopify yet will be kept.',
                     'Sync stays paused afterwards. A new recovery point of today’s state is saved first, so you can undo the restore.',
                 ].filter((l) => l !== '')}
                 confirmLabel="Restore"
@@ -238,7 +261,7 @@ export function UndoSection({ sync }: { sync: ShopifySync }) {
                 {latest ? (
                     <>
                         Latest recovery point: <span className="break-all font-mono text-xs text-[var(--color-foreground)]">{latest.batchId}</span>, saved {formatWhen(latest.createdAt)} (
-                        {snapshotNoteText(latest.note).toLowerCase()}, {latest.items} items).
+                        {snapshotKindText(latest.kind).toLowerCase()}, {latest.items} items).
                     </>
                 ) : (
                     'No recovery point is saved yet.'

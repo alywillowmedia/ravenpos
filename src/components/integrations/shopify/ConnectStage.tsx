@@ -4,7 +4,7 @@ import { Input } from '../../ui/Input';
 import { Select } from '../../ui/Select';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { buildLocationsParams, buildSaveConfigParams } from '../../../lib/shopifySyncAdmin';
-import { ActionError, Notice } from './shared';
+import { ActionError, ConfirmDialog, Notice } from './shared';
 import { useSectionAction } from './sectionHelpers';
 
 export function ConnectStage({ sync }: { sync: ShopifySync }) {
@@ -15,6 +15,8 @@ export function ConnectStage({ sync }: { sync: ShopifySync }) {
     const [locationId, setLocationId] = useState('');
     const [scopesOk, setScopesOk] = useState(true);
     const [savedStore, setSavedStore] = useState<string | null>(null);
+    const [confirming, setConfirming] = useState(false);
+    const running = config !== null && config.sync_paused === false;
 
     const lookUp = async () => {
         setSavedStore(null);
@@ -26,6 +28,7 @@ export function ConnectStage({ sync }: { sync: ShopifySync }) {
     };
 
     const save = async () => {
+        setConfirming(false);
         const location = locations?.find((l) => l.id === locationId) ?? null;
         const { data } = await act.run('save_config', () => buildSaveConfigParams(storeInput, location));
         if (data) {
@@ -77,7 +80,7 @@ export function ConnectStage({ sync }: { sync: ShopifySync }) {
                             options={locations.map((l) => ({ value: l.id, label: l.name }))}
                         />
                     </div>
-                    <Button onClick={() => void save()} disabled={act.anyBusy || locationId === ''} isLoading={act.pending === 'save_config'}>
+                    <Button onClick={() => (running ? setConfirming(true) : void save())} disabled={act.anyBusy || locationId === ''} isLoading={act.pending === 'save_config'}>
                         Save connection
                     </Button>
                 </div>
@@ -88,6 +91,16 @@ export function ConnectStage({ sync }: { sync: ShopifySync }) {
                 </Notice>
             )}
             <ActionError message={act.error} />
+
+            <ConfirmDialog
+                isOpen={confirming}
+                title="Save the connection"
+                lines={['This pauses sync. Saving the connection always leaves sync paused, and nothing is sent until you resume it.']}
+                confirmLabel="Save and pause sync"
+                onConfirm={() => void save()}
+                onCancel={() => setConfirming(false)}
+                isBusy={act.pending === 'save_config'}
+            />
         </div>
     );
 }

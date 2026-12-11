@@ -4,6 +4,7 @@ import {
     PILOT_SIZE,
     adminErrorMessage,
     buildAcknowledgeParams,
+    buildResumeConfirmParams,
     buildEnableItemsParams,
     buildLinkParams,
     buildPauseParams,
@@ -15,12 +16,23 @@ import {
     nextEnableBatch,
     type LinkPreviewData,
 } from '../../src/lib/shopifySyncAdmin';
+import { plainServerText } from '../../src/lib/shopifySyncText';
+import { LINKED_ITEM_MAX, fetchAllPages, linkedItemsFilter } from '../../src/lib/shopifySyncQueries';
+import { SHOPIFY_SYNC_CONSIGNOR_ID } from '../../src/lib/syncedQuantity';
 import {
+    checksMayHaveStopped,
+    continueEnablingLabel,
     csvCell,
+    isListedInQueue,
+    isStranded,
+    latestSetupSnapshot,
     linkPreviewCsv,
+    logDirectionText,
+    needsShopifyCheck,
     nextStage,
     parseStatus,
     queueButtons,
+    reversalSummary,
     restoreGate,
     rolloutStages,
     shopifyProductUrl,
@@ -40,6 +52,7 @@ const status = (over: Partial<SyncStatus> & { paused?: boolean; pausedAt?: strin
     last_push_at: null,
     last_webhook_at: null,
     last_reconcile_at: null,
+    last_reconcile_run_at: null,
     stranded: 0,
     open_alerts: 0,
     ...over,
@@ -93,6 +106,28 @@ describe('rolloutStages', () => {
         expect(nextStage(done)).toBeNull();
         const paused = rolloutStages(status({ linked: 40, enabled: 40, paused: true }), local({ snapshotCount: 1 }));
         expect(nextStage(paused)?.id).toBe('resume');
+    });
+
+    it('a fully rolled-out store that is paused shows the rest as Done (done is decided before paused)', () => {
+        const stages = rolloutStages(status({ linked: 40, enabled: 40, paused: true }), local({ snapshotCount: 1 }));
+        expect(stages.find((x) => x.id === 'rest')!.state).toBe('done');
+    });
+
+    it('the locked reason for the rest tells "watch the pilot first" from "paused, resolve it first"', () => {
+        const pilot = rolloutStages(status({ linked: 40, enabled: 5 }), local({ snapshotCount: 1 })).find((x) => x.id === 'rest')!;
+        expect(pilot.state).toBe('locked');
+        expect(pilot.reason).toMatch(/resume sync and watch/i);
+        const pausedAfterRunning = rolloutStages(
+            status({ linked: 40, enabled: 5, last_push_at: '2026-12-10T10:00:00Z', config: { store_name: 's', location_name: 'l', sync_paused: true, paused_reason: 'Too many mismatches', paused_at: null } }),
+            local({ snapshotCount: 1 }),
+        ).find((x) => x.id === 'rest')!;
+        expect(pausedAfterRunning.reason).toMatch(/Sync is paused \(Too many mismatches\)/);
+        expect(pausedAfterRunning.reason).toMatch(/resolve that and resume before enabling more/i);
+    });
+
+    it('labels the continue button with the number of remaining items', () => {
+        expect(continueEnablingLabel(12)).toBe('Continue enabling 12 remaining items');
+        expect(continueEnablingLabel(1)).toBe('Continue enabling 1 remaining item');
     });
 
     it('done comes from the server counts, not from this tab (a reload shows the truth)', () => {
@@ -231,6 +266,10 @@ describe('spreadsheet download', () => {
         expect(csvCell('say "hi"')).toBe('"say ""hi"""');
         expect(csvCell('a,b')).toBe('"a,b"');
         expect(csvCell('safe')).toBe('safe');
+        for (const start of ['  =SUM(A1)', ' +1', '  -1', ' \t@x']) {
+            expect(csvCell(start).replace(/^"/, '')).toMatch(/^'/);
+        }
+        expect(csvCell('a = b')).toBe('a = b');
         expect(csvCell(null)).toBe('');
         expect(csvCell(7)).toBe('7');
     });
@@ -262,6 +301,9 @@ describe('labels and queue buttons', () => {
         const unknown = queueButtons({ status: 'failed', had_unknown_outcome: true });
         expect([unknown.retry.enabled, unknown.discard.enabled]).toEqual([false, true]);
         expect(unknown.retry.reason).toMatch(/Shopify/);
+        expect([unknown.resolve.enabled]).toEqual([true]);
+        expect(needsShopifyCheck({ status: 'failed', had_unknown_outcome: true })).toBe(true);
+        expect(needsShopifyCheck({ status: 'failed', had_unknown_outcome: false })).toBe(false);
         const review = queueButtons({ status: 'needs_review' });
         expect([review.retry.enabled, review.resolve.enabled, review.discard.enabled]).toEqual([false, true, true]);
         for (const st of ['sent', 'voided', 'sending']) {
@@ -287,5 +329,129 @@ describe('restoreGate', () => {
     it('is disabled without a configuration', () => {
         expect(restoreGate(null, now).allowed).toBe(false);
         expect(restoreGate(status({ config: null }), now).allowed).toBe(false);
+    });
+});
+
+
+describe('stranded changes are listed in the queue', () => {
+    const linked = { sync_enabled: true, shopify_inventory_item_id: 'inv1' };
+    it('a waiting change whose item no longer has sync on, or is linked elsewhere, is stranded', () => {
+        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false, shopify_inventory_item_id: 'inv1' } })).toBe(true);
+        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: true, shopify_inventory_item_id: 'inv2' } })).toBe(true);
+        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: null })).toBe(true);
+    });
+    it('a normal waiting change, a reversal, and rows past waiting are not stranded', () => {
+        expect(isStranded({ status: 'pending', shopify_inventory_item_id: 'inv1', items: linked })).toBe(false);
+        expect(isStranded({ status: 'pending', reason: 'reversal', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false } })).toBe(false);
+        expect(isStranded({ status: 'sent', items: { sync_enabled: false } })).toBe(false);
+    });
+    it('the queue lists failed, review and stranded rows only, and a stranded row can be discarded', () => {
+        expect(isListedInQueue({ status: 'failed' })).toBe(true);
+        expect(isListedInQueue({ status: 'needs_review' })).toBe(true);
+        expect(isListedInQueue({ status: 'pending', shopify_inventory_item_id: 'inv1', items: linked })).toBe(false);
+        const stranded = { status: 'pending', shopify_inventory_item_id: 'inv1', items: { sync_enabled: false, shopify_inventory_item_id: 'inv1' } };
+        expect(isListedInQueue(stranded)).toBe(true);
+        expect(queueButtons(stranded).discard.enabled).toBe(true);
+        expect(queueButtons(stranded).retry.enabled).toBe(false);
+    });
+});
+
+describe('recovery points and activity labels', () => {
+    it('the latest setup point is the newest one of kind setup, whatever the list order', () => {
+        const list = [
+            { batchId: 'a', createdAt: '2026-12-10T12:00:00Z', kind: 'pre_enable' },
+            { batchId: 'b', createdAt: '2026-12-09T12:00:00Z', kind: 'setup' },
+            { batchId: 'c', createdAt: '2026-12-10T08:00:00Z', kind: 'setup' },
+        ];
+        expect(latestSetupSnapshot(list)?.batchId).toBe('c');
+        expect(latestSetupSnapshot(list.filter((b) => b.kind !== 'setup'))).toBeNull();
+    });
+
+    it('labels the directions the database writes, with no raw identifier', () => {
+        for (const d of ['webhook_from_shopify', 'push_to_shopify', 'reconcile', 'enable', 'restore']) {
+            const text = logDirectionText(d);
+            expect(text).not.toBe(d);
+            expect(text).not.toMatch(/_|reconcile/);
+        }
+        expect(logDirectionText('something_new')).toBe('Something new');
+    });
+});
+
+describe('summary of a reversal preview', () => {
+    it('splits the changes by whether sync is on for the item', () => {
+        const row = (n: number, delta: number, syncEnabled: boolean) => ({ id: id(n), itemId: id(n), sku: 's', name: 'n', delta, sentAt: '2026-12-10T10:00:00Z', reason: null, syncEnabled });
+        expect(reversalSummary([row(1, -2, true), row(2, 3, true), row(3, -4, false)])).toEqual({ syncOn: { count: 2, net: 1 }, syncOff: { count: 1, net: -4 } });
+        expect(reversalSummary([])).toEqual({ syncOn: { count: 0, net: 0 }, syncOff: { count: 0, net: 0 } });
+    });
+});
+
+describe('check against Shopify warning', () => {
+    const now = Date.parse('2026-12-10T12:00:00Z');
+    const running = (last: string | null) => status({ paused: false, last_reconcile_run_at: last });
+    it('warns when sync is running and the last check was more than 45 minutes ago, or never', () => {
+        expect(checksMayHaveStopped(running(null), now)).toBe(true);
+        expect(checksMayHaveStopped(running('2026-12-10T11:14:00Z'), now)).toBe(true);
+        expect(checksMayHaveStopped(running('2026-12-10T11:16:00Z'), now)).toBe(false);
+    });
+    it('does not warn while paused or without a connection', () => {
+        expect(checksMayHaveStopped(status({ paused: true }), now)).toBe(false);
+        expect(checksMayHaveStopped(status({ config: null }), now)).toBe(false);
+        expect(checksMayHaveStopped(null, now)).toBe(false);
+    });
+    it('reads the new status field', () => {
+        expect(parseStatus({ config: null, last_reconcile_run_at: '2026-12-10T11:00:00Z' })?.last_reconcile_run_at).toBe('2026-12-10T11:00:00Z');
+    });
+});
+
+describe('resume confirmation builder', () => {
+    it('sends the preview fingerprint and refuses without one', () => {
+        expect(buildResumeConfirmParams('a'.repeat(64))).toEqual({ previewHash: 'a'.repeat(64) });
+        expect(() => buildResumeConfirmParams(null)).toThrow(AdminParamsError);
+        expect(() => buildResumeConfirmParams('nope')).toThrow(AdminParamsError);
+    });
+});
+
+describe('linked items come from the synced vendor only, every page', () => {
+    it('filters by the synced vendor', () => {
+        expect(linkedItemsFilter()).toEqual({ consignor_id: SHOPIFY_SYNC_CONSIGNOR_ID });
+    });
+    it('reads pages until a short one and reports no cap', async () => {
+        const calls: [number, number][] = [];
+        const res = await fetchAllPages(
+            async (from, to) => {
+                calls.push([from, to]);
+                return Array.from({ length: from === 0 ? 3 : 1 }, (_, i) => from + i);
+            },
+            3,
+            100,
+        );
+        expect(res).toEqual({ rows: [0, 1, 2, 3], capped: false });
+        expect(calls).toEqual([[0, 2], [3, 5]]);
+    });
+    it('stops at the cap and says so instead of cutting silently', async () => {
+        const res = await fetchAllPages(async (from) => Array.from({ length: 3 }, (_, i) => from + i), 3, 7);
+        expect(res.capped).toBe(true);
+        expect(res.rows).toHaveLength(7);
+        expect(LINKED_ITEM_MAX).toBeGreaterThan(1000);
+    });
+});
+
+describe('server messages in the page vocabulary', () => {
+    it.each([
+        ['Outbox row not found: 0000', 'Change not found'],
+        ['Outbox row is not awaiting review: 0000', 'This change is not waiting for review'],
+        ['Outbox row cannot be retried: 0000', 'This change cannot be tried again'],
+        ['Outbox row is voided: 0000', 'This change was discarded'],
+        ['Snapshot batch not found', 'Recovery point not found'],
+        ['Snapshot required before linking', 'Save a recovery point before linking'],
+        ['Item is not in the snapshot batch: 0000', 'Item is not in the recovery point'],
+    ])('rewrites %s', (server, expected) => {
+        expect(plainServerText(server)).toBe(expected);
+    });
+    it('rewrites the other internal words and leaves plain text alone', () => {
+        expect(plainServerText('Too many outbox rows')).toBe('Too many queue rows');
+        expect(plainServerText('Reconcile found 30 mismatched items')).toBe('A check against Shopify found 30 mismatched items');
+        expect(plainServerText('Reconciliation stopped')).not.toMatch(/reconcil/i);
+        expect(plainServerText('Preview is out of date \u2014 preview again')).toBe('Preview is out of date \u2014 preview again');
     });
 });

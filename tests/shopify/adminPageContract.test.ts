@@ -45,8 +45,16 @@ describe('admin page contract: builders against the server validation', () => {
 });
 
 describe('admin page contract: every run() call in src/', () => {
-    const CALL = /\brun\(\s*'([a-z_]+)'\s*,\s*([^\n]*)/g;
+    // A call can be split across lines: `run(\n 'name',\n () => build...(...)\n)`. The text after the name is read up to the closing line.
+    const CALL = /\brun\(\s*'([a-z_]+)'\s*,\s*([^;]*?)(?:\)\s*[;.,)]|\)\s*$)/gm;
     const calls = sources.flatMap((s) => [...s.text.matchAll(CALL)].map((m) => ({ file: s.rel, action: m[1], rest: m[2] })));
+
+    it('reads a call that is split across several lines', () => {
+        const found = [...`await act.run(\n    'pause',\n    () => buildPauseParams(reason),\n);`.matchAll(CALL)];
+        expect(found).toHaveLength(1);
+        expect(found[0][1]).toBe('pause');
+        expect(found[0][2]).toMatch(/buildPauseParams/);
+    });
 
     it("finds the page's calls", () => {
         expect(calls.length).toBeGreaterThan(10);
@@ -91,6 +99,15 @@ describe('admin page contract: every run() call in src/', () => {
         const called = new Set(calls.map((c) => c.action));
         const missing = [...new Set(ADMIN_CALL_EXAMPLES.map((e) => e.action))].filter((a) => !called.has(a));
         expect(missing).toEqual([]);
+    });
+});
+
+describe('response types come from the server', () => {
+    it('the page types are the server types (a change there fails the type check, not a silent mismatch)', () => {
+        const text = readFileSync(join(SRC, 'lib', 'shopifySyncAdmin.ts'), 'utf8');
+        expect(text).toMatch(/import type \{[^}]*ReconcileResult[^}]*\} from '[^']*shopifySync\/reconcile\.ts'/);
+        expect(text).toMatch(/import type \{[^}]*LinkPreview[^}]*\} from '[^']*shopifySync\/matching\.ts'/);
+        expect(text).toMatch(/import type \{[^}]*ReversalPreviewRow[^}]*\} from '[^']*shopifySync\/admin\.ts'/);
     });
 });
 

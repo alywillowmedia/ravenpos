@@ -4,13 +4,15 @@ import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
 import type { QueueRow, ShopifySync } from '../../../hooks/useShopifySync';
 import { buildResolveParams, buildRetryParams, buildVoidParams, type OutboxResolution } from '../../../lib/shopifySyncAdmin';
-import { formatChange, formatWhen, outboxReference, queueButtons, shopifyProductUrl } from '../../../lib/shopifySyncView';
+import { formatChange, formatWhen, isStranded, needsShopifyCheck, outboxReference, queueButtons, shopifyProductUrl } from '../../../lib/shopifySyncView';
+import { plainServerText } from '../../../lib/shopifySyncText';
 import { ActionError, ConfirmDialog, Section } from './shared';
 import { itemLabel, useSectionAction } from './sectionHelpers';
 
 type Asking = { kind: 'resolve'; row: QueueRow; resolution: OutboxResolution } | { kind: 'discard'; row: QueueRow } | null;
 
-const COUNT_LABELS: [keyof ShopifyCounts, string][] = [
+type Counts = NonNullable<ShopifySync['status']>['outbox'];
+const COUNT_LABELS: [keyof Counts, string][] = [
     ['pending', 'Waiting'],
     ['sending', 'Sending'],
     ['sent', 'Delivered'],
@@ -18,12 +20,19 @@ const COUNT_LABELS: [keyof ShopifyCounts, string][] = [
     ['needs_review', 'Need review'],
     ['voided', 'Discarded'],
 ];
-type ShopifyCounts = NonNullable<ShopifySync['status']>['outbox'];
+
+function badgeFor(row: QueueRow): { label: string; variant: 'danger' | 'warning' | 'secondary' } {
+    if (row.status === 'needs_review') return { label: 'Needs review', variant: 'warning' };
+    if (row.status === 'failed') return row.had_unknown_outcome ? { label: 'Failed, may have gone through', variant: 'warning' } : { label: 'Failed', variant: 'danger' };
+    return { label: 'Stuck', variant: 'secondary' };
+}
 
 export function QueueSection({ sync }: { sync: ShopifySync }) {
     const act = useSectionAction(sync);
     const [asking, setAsking] = useState<Asking>(null);
     const [reason, setReason] = useState('');
+    // Only the row that was acted on shows a spinner.
+    const [actingId, setActingId] = useState<string | null>(null);
     const counts = sync.status?.outbox;
     const store = sync.status?.config?.store_name ?? null;
     const rows = sync.outbox;
@@ -34,13 +43,20 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
         act.setError(null);
     };
 
+    const retry = (row: QueueRow) => {
+        setActingId(row.id);
+        void act.run('retry_outbox', () => buildRetryParams(row.id)).finally(() => setActingId(null));
+    };
+
     const confirm = async () => {
         if (!asking) return;
         const { row } = asking;
+        setActingId(row.id);
         const result =
             asking.kind === 'resolve'
                 ? await act.run('resolve_outbox', () => buildResolveParams(row.id, asking.resolution))
                 : await act.run('void_outbox', () => buildVoidParams(row.id, reason));
+        setActingId(null);
         if (!result.error) close();
     };
 
@@ -49,7 +65,15 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
         const { row } = asking;
         const base = [`Change: ${formatChange(row.delta)} for ${itemLabel(row.items)}`, `Reference: ${outboxReference(row.id)}`];
         if (asking.kind === 'discard') {
-            return [...base, 'Discarding stops RavenPOS from sending this change. The RavenPOS count is not changed by discarding, so the two counts may differ until the next check against Shopify.'];
+            if (isStranded(row)) {
+                return [...base, 'This change can no longer be sent because the item does not have sync on. Discarding removes it from the list. The RavenPOS count is not changed.'];
+            }
+            return [
+                ...base,
+                'Discarding stops RavenPOS from sending this change to Shopify. The RavenPOS count is not changed now.',
+                'The next check against Shopify sets the RavenPOS count to Shopify’s count, so the discarded change is dropped from RavenPOS too. For example, a sale Shopify never received will show as in stock again.',
+                'If the change really happened, adjust the count afterwards.',
+            ];
         }
         return asking.resolution === 'delivered'
             ? [...base, 'Choose this only if Shopify already shows this change in the item’s inventory history. RavenPOS will treat it as delivered and not send it again.']
@@ -74,45 +98,53 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
                 <ul className="mt-4 space-y-3">
                     {rows.map((row) => {
                         const buttons = queueButtons(row);
-                        const review = row.status === 'needs_review';
-                        const url = review ? shopifyProductUrl(store, row.items?.shopify_product_id) : null;
+                        const check = needsShopifyCheck(row);
+                        const stranded = isStranded(row);
+                        const badge = badgeFor(row);
+                        const url = shopifyProductUrl(store, row.items?.shopify_product_id);
+                        const mine = actingId === row.id;
                         return (
                             <li key={row.id} className="rounded-xl border border-[var(--color-border)] p-4">
                                 <div className="flex flex-wrap items-center gap-2">
-                                    <Badge variant={review ? 'warning' : 'danger'}>{review ? 'Needs review' : 'Failed'}</Badge>
+                                    <Badge variant={badge.variant}>{badge.label}</Badge>
                                     <span className="text-sm font-medium text-[var(--color-foreground)]">{itemLabel(row.items)}</span>
                                 </div>
                                 <p className="mt-1 text-sm text-[var(--color-foreground)]">
                                     Change {formatChange(row.delta)}, made {formatWhen(row.created_at)}
                                 </p>
-                                {row.last_error && <p className="mt-1 break-words text-sm text-[var(--color-muted)]">{row.last_error}</p>}
-                                {review && (
-                                    <div className="mt-2 text-sm text-[var(--color-muted)]">
-                                        <p>
-                                            Reference: <span className="break-all font-mono text-xs text-[var(--color-foreground)]">{outboxReference(row.id)}</span>
-                                        </p>
-                                        <p className="mt-1">Check this item&rsquo;s inventory history in Shopify for this change before choosing.</p>
-                                        {url && (
-                                            <a href={url} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block font-medium text-[var(--color-primary)] hover:underline">
-                                                Open this product in Shopify
-                                            </a>
-                                        )}
-                                    </div>
+                                {stranded && (
+                                    <p className="mt-1 text-sm text-[var(--color-muted)]">This item no longer has sync on, so this change will never be sent. You can discard it.</p>
                                 )}
+                                {row.last_error && <p className="mt-1 break-words text-sm text-[var(--color-muted)]">{plainServerText(row.last_error)}</p>}
+                                <div className="mt-2 text-sm text-[var(--color-muted)]">
+                                    {check && (
+                                        <>
+                                            <p>
+                                                Reference: <span className="break-all font-mono text-xs text-[var(--color-foreground)]">{outboxReference(row.id)}</span>
+                                            </p>
+                                            <p className="mt-1">Check this item&rsquo;s inventory history in Shopify for this change before choosing.</p>
+                                        </>
+                                    )}
+                                    {url && !stranded && (
+                                        <a href={url} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block font-medium text-[var(--color-primary)] hover:underline">
+                                            Open this product in Shopify
+                                        </a>
+                                    )}
+                                </div>
                                 <div className="mt-3 flex flex-wrap gap-2">
-                                    {!review && (
+                                    {row.status === 'failed' && (
                                         <Button
                                             size="sm"
                                             variant="secondary"
                                             disabled={act.anyBusy || !buttons.retry.enabled}
                                             title={buttons.retry.enabled ? undefined : buttons.retry.reason}
-                                            isLoading={act.pending === 'retry_outbox'}
-                                            onClick={() => void act.run('retry_outbox', () => buildRetryParams(row.id))}
+                                            isLoading={mine && act.pending === 'retry_outbox'}
+                                            onClick={() => retry(row)}
                                         >
                                             Retry
                                         </Button>
                                     )}
-                                    {review && (
+                                    {check && (
                                         <>
                                             <Button size="sm" variant="secondary" disabled={act.anyBusy || !buttons.resolve.enabled} onClick={() => setAsking({ kind: 'resolve', row, resolution: 'delivered' })}>
                                                 Mark delivered
@@ -132,7 +164,7 @@ export function QueueSection({ sync }: { sync: ShopifySync }) {
                                         Discard this change
                                     </Button>
                                 </div>
-                                {!buttons.retry.enabled && !review && <p className="mt-2 text-xs text-[var(--color-muted)]">{buttons.retry.reason}</p>}
+                                {row.status === 'failed' && !buttons.retry.enabled && <p className="mt-2 text-xs text-[var(--color-muted)]">{buttons.retry.reason}</p>}
                             </li>
                         );
                     })}

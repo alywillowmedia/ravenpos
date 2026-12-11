@@ -13,6 +13,9 @@ import { describe, expect, it } from 'vitest';
 
 const SRC = join(__dirname, '..', '..', 'src');
 const FORBIDDEN = /outbox|delta|reconcile/i;
+// The one exception: the reference Shopify shows in the item's inventory history for a change (the owner looks it up there,
+// so it has to be written exactly as Shopify has it). Nothing else may contain these words.
+const SHOPIFY_REFERENCE = /gid:\/\/ravenpos\/ShopifyOutbox\//g;
 
 function walk(dir: string): string[] {
     return readdirSync(dir).flatMap((n) => {
@@ -25,6 +28,7 @@ function walk(dir: string): string[] {
 const files = [
     join(SRC, 'pages', 'ShopifySetup.tsx'),
     join(SRC, 'hooks', 'useShopifySync.ts'),
+    join(SRC, 'lib', 'shopifySyncView.ts'),
     ...walk(join(SRC, 'components', 'integrations')),
 ].map((p) => ({ rel: relative(SRC, p).split(sep).join('/'), text: readFileSync(p, 'utf8') }));
 
@@ -38,7 +42,7 @@ function stripComments(text: string): string {
 }
 
 /** The user-visible pieces of a source file, as scoped above. */
-export function visibleStrings(source: string): string[] {
+export function visibleStrings(source: string, jsx = true): string[] {
     const text = stripComments(source);
     const out: string[] = [];
     for (const m of text.matchAll(/'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`/g)) {
@@ -46,8 +50,8 @@ export function visibleStrings(source: string): string[] {
         const s = (m[1] ?? m[2] ?? (m[3] ?? '').replace(/\$\{[^}]*\}/g, '')) ?? '';
         if (!/^[a-z0-9_]*$/.test(s)) out.push(s);
     }
-    for (const m of text.matchAll(/>([^<>{}]+)</g)) out.push(m[1]);
-    return out;
+    if (jsx) for (const m of text.matchAll(/>([^<>{}]+)</g)) out.push(m[1]);
+    return out.map((t) => t.replace(SHOPIFY_REFERENCE, ''));
 }
 
 describe('copy rules', () => {
@@ -63,7 +67,12 @@ describe('copy rules', () => {
     });
 
     it.each(files.map((f) => [f.rel, f.text] as const))('%s has no "outbox", "delta" or "reconcile" in text the owner can see', (_rel, text) => {
-        const offenders = visibleStrings(text).filter((s) => FORBIDDEN.test(s));
+        const offenders = visibleStrings(text, _rel.endsWith('.tsx')).filter((s) => FORBIDDEN.test(s));
         expect(offenders).toEqual([]);
+    });
+
+    it('allows the Shopify reference and nothing else with those words', () => {
+        expect(visibleStrings('const r = `gid://ravenpos/ShopifyOutbox/${id}`', false).filter((s) => FORBIDDEN.test(s))).toEqual([]);
+        expect(visibleStrings('const r = `Outbox ${id}`', false).filter((s) => FORBIDDEN.test(s))).toHaveLength(1);
     });
 });

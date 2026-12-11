@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AdminParamsError, type AdminAction, type AdminActionParams, type RunResult } from '../../../lib/shopifySyncAdmin';
-import type { ShopifySync } from '../../../hooks/useShopifySync';
+import { BUSY_MESSAGE, type ShopifySync } from '../../../hooks/useShopifySync';
+import { plainServerText } from '../../../lib/shopifySyncText';
 
 /**
  * Runs one admin action for a section: builds its params (a refused input is explained, nothing is sent), shows progress,
@@ -9,6 +10,11 @@ import type { ShopifySync } from '../../../hooks/useShopifySync';
 export function useSectionAction(sync: Pick<ShopifySync, 'run' | 'busy'>) {
     const [error, setError] = useState<string | null>(null);
     const [pending, setPending] = useState<AdminAction | null>(null);
+
+    // "Another action is still running" is only true while it is: it goes away when the running action finishes.
+    useEffect(() => {
+        if (sync.busy === null) setError((current) => (current === BUSY_MESSAGE ? null : current));
+    }, [sync.busy]);
 
     const run = useCallback(
         async <A extends AdminAction>(action: A, build: () => AdminActionParams[A]): Promise<RunResult<A>> => {
@@ -26,7 +32,7 @@ export function useSectionAction(sync: Pick<ShopifySync, 'run' | 'busy'>) {
             setPending(action);
             const result = await sync.run(action, params);
             setPending(null);
-            if (result.error) setError(result.error);
+            if (result.error) setError(plainServerText(result.error));
             return result;
         },
         [sync],

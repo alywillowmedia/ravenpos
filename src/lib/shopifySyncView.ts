@@ -1,7 +1,8 @@
 // Pure view logic for the Shopify sync page: the status shape, which rollout stage is available, plain-words labels,
 // safe Shopify links, the spreadsheet download, and which queue buttons are allowed. No React, no network.
 
-import { RESTORE_WAIT_MINUTES, type LinkPreviewData } from './shopifySyncAdmin';
+import { RESTORE_WAIT_MINUTES, type LinkPreviewData, type ReversalRow } from './shopifySyncAdmin';
+import { plainServerText } from './shopifySyncText';
 
 // ---------------------------------------------------------------------------
 // Status (the shopify_sync_status() answer)
@@ -22,7 +23,10 @@ export type SyncStatus = {
     outbox: QueueCounts;
     last_push_at: string | null;
     last_webhook_at: string | null;
+    /** The last time a check against Shopify CORRECTED a count (it is read from the activity log). */
     last_reconcile_at: string | null;
+    /** The last time a check against Shopify completed (whether or not it corrected anything). */
+    last_reconcile_run_at: string | null;
     stranded: number;
     open_alerts: number;
 };
@@ -63,6 +67,7 @@ export function parseStatus(raw: unknown): SyncStatus | null {
         last_push_at: str(r.last_push_at),
         last_webhook_at: str(r.last_webhook_at),
         last_reconcile_at: str(r.last_reconcile_at),
+        last_reconcile_run_at: str(r.last_reconcile_run_at),
         stranded: num(r.stranded),
         open_alerts: num(r.open_alerts),
     };
@@ -155,13 +160,22 @@ export function rolloutStages(status: SyncStatus | null, local: LocalRolloutStat
               : make('resume', 'done', 'Sync is running.'),
     );
 
+    // "Done" is decided first, so a fully rolled-out store that is paused still shows Done.
+    const neverRan = !status?.last_push_at && !status?.last_webhook_at && !status?.last_reconcile_run_at;
+    const pausedReason = status?.config?.paused_reason ? plainServerText(status.config.paused_reason) : null;
     stages.push(
         enabled === 0
             ? make('rest', 'locked', 'Enable the pilot items first.')
-            : paused
-              ? make('rest', 'locked', 'Resume sync and watch the pilot items first.')
-              : linked > 0 && enabled >= linked
-                ? make('rest', 'done', 'Every linked item has sync on.')
+            : linked > 0 && enabled >= linked
+              ? make('rest', 'done', 'Every linked item has sync on.')
+              : paused
+                ? make(
+                      'rest',
+                      'locked',
+                      neverRan
+                          ? 'The pilot items are enabled. Resume sync and watch them first.'
+                          : `Sync is paused${pausedReason ? ` (${pausedReason})` : ''}. Resolve that and resume before enabling more.`,
+                  )
                 : make('rest', 'current', `Turn sync on for the other ${linked - enabled} linked items.`),
     );
 
@@ -221,37 +235,45 @@ export function alertDetailLines(detail: unknown): string[] {
     if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return [];
     const d = detail as Record<string, unknown>;
     const lines: string[] = [];
-    if (typeof d.reason === 'string' && d.reason !== '') lines.push(d.reason);
-    if (typeof d.error === 'string' && d.error !== '') lines.push(d.error);
-    if (typeof d.firstError === 'string' && d.firstError !== '') lines.push(d.firstError);
+    if (typeof d.reason === 'string' && d.reason !== '') lines.push(plainServerText(d.reason));
+    if (typeof d.error === 'string' && d.error !== '') lines.push(plainServerText(d.error));
+    if (typeof d.firstError === 'string' && d.firstError !== '') lines.push(plainServerText(d.firstError));
     if (typeof d.total === 'number') lines.push(`${d.total} products`);
     if (typeof d.mismatched === 'number') lines.push(`${d.mismatched} items did not match`);
     if (typeof d.hint === 'string' && d.hint !== '') lines.push(d.hint);
     return lines;
 }
 
-const NOTE_WORDS: [RegExp, string][] = [
-    [/^pre-enable$/, 'Saved automatically before enabling items'],
-    [/^pre-restore of /, 'Saved automatically before a restore'],
-];
-export function snapshotNoteText(note: string | null): string {
-    if (!note) return 'Saved from the setup steps';
-    for (const [re, text] of NOTE_WORDS) if (re.test(note)) return text;
-    return note;
+export type SnapshotKind = 'setup' | 'pre_enable' | 'pre_restore' | 'other';
+
+/** What a recovery point is, in words. */
+export function snapshotKindText(kind: string): string {
+    switch (kind) {
+        case 'setup':
+            return 'Saved from the setup steps';
+        case 'pre_enable':
+            return 'Saved automatically before enabling items';
+        case 'pre_restore':
+            return 'Saved automatically before a restore';
+        default:
+            return 'Saved recovery point';
+    }
 }
 
+// The directions the sync functions write (apply_shopify_inventory_level, restore_shopify_sync_snapshot) and the older import ones.
 const LOG_DIRECTION_WORDS: Record<string, string> = {
+    webhook_from_shopify: 'Received from Shopify',
+    push_to_shopify: 'Sent to Shopify',
+    reconcile: 'Corrected by a check against Shopify',
+    enable: 'Sync turned on',
+    restore: 'Restored from a recovery point',
     import: 'Imported from Shopify',
     force_sync_from_shopify: 'Copied from Shopify',
-    push_to_shopify: 'Sent to Shopify',
-    webhook: 'Received from Shopify',
-    reconcile: 'Checked against Shopify',
-    restore: 'Restored from a recovery point',
-    enable: 'Sync turned on',
-    worker: 'Sent to Shopify',
 };
 export function logDirectionText(direction: string): string {
-    return LOG_DIRECTION_WORDS[direction] ?? direction.replace(/_/g, ' ');
+    if (LOG_DIRECTION_WORDS[direction]) return LOG_DIRECTION_WORDS[direction];
+    const words = plainServerText(direction.replace(/_/g, ' ')).trim();
+    return words === '' ? 'Count changed' : words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 // ---------------------------------------------------------------------------
@@ -265,22 +287,49 @@ export type QueueButtons = {
     discard: { enabled: boolean; reason: string };
 };
 
+/** A change the owner has to check in Shopify before choosing: it needs review, or it failed and may have gone through. */
+export function needsShopifyCheck(row: QueueRowState): boolean {
+    return row.status === 'needs_review' || (row.status === 'failed' && row.had_unknown_outcome === true);
+}
+
 /** Which buttons a queue row may use: exactly the statuses the server accepts for each action. */
 export function queueButtons(row: QueueRowState): QueueButtons {
     const failed = row.status === 'failed';
-    const review = row.status === 'needs_review';
+    const check = needsShopifyCheck(row);
     return {
         retry: failed
             ? row.had_unknown_outcome
-                ? { enabled: false, reason: 'Shopify may already have received this change. Check its inventory history in Shopify first.' }
+                ? { enabled: false, reason: 'Shopify may already have received this change, so it cannot be tried again. Check its inventory history in Shopify, then mark it delivered or resend it.' }
                 : { enabled: true, reason: '' }
             : { enabled: false, reason: 'Only a failed change can be tried again.' },
-        resolve: review ? { enabled: true, reason: '' } : { enabled: false, reason: 'Only a change that needs review can be marked.' },
+        resolve: check ? { enabled: true, reason: '' } : { enabled: false, reason: 'Only a change that needs review can be marked.' },
         discard:
-            failed || review || row.status === 'pending'
+            failed || row.status === 'needs_review' || row.status === 'pending'
                 ? { enabled: true, reason: '' }
                 : { enabled: false, reason: 'Only a change that has not been delivered can be discarded.' },
     };
+}
+
+export type QueueListRow = {
+    status: string;
+    reason?: string | null;
+    shopify_inventory_item_id?: string | null;
+    items?: { sync_enabled?: boolean | null; shopify_inventory_item_id?: string | null } | null;
+};
+
+/**
+ * A waiting change that can never be sent: its item no longer has sync on or is linked to something else (the same rule
+ * the server uses to count stranded changes; a reversal goes out by the id stored on it, whatever the item says now).
+ */
+export function isStranded(row: QueueListRow): boolean {
+    if (row.status !== 'pending' || row.reason === 'reversal') return false;
+    const item = row.items;
+    return !(item && item.sync_enabled === true && item.shopify_inventory_item_id === row.shopify_inventory_item_id);
+}
+
+/** Which rows the queue lists: failed, needing review, or stranded. */
+export function isListedInQueue(row: QueueListRow): boolean {
+    return row.status === 'failed' || row.status === 'needs_review' || isStranded(row);
 }
 
 export function formatChange(amount: number): string {
@@ -337,11 +386,16 @@ export function shopifyProductUrl(storeName: string | null | undefined, productI
 // Spreadsheet download of the link preview
 // ---------------------------------------------------------------------------
 
+const APOSTROPHE = String.fromCharCode(39);
+const QUOTE = String.fromCharCode(34);
+
 /** A cell safe to open in a spreadsheet: formula starters are defused with a leading apostrophe, quotes are escaped. */
 export function csvCell(value: string | number | null | undefined): string {
-    let text = value === null || value === undefined ? '' : String(value);
-    if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
-    return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+    const raw = value === null || value === undefined ? '' : String(value);
+    // Also when only spaces come before the formula character: spreadsheets skip them.
+    const defused = /^(?:[\t\r]|\s*[=+\-@])/.test(raw) ? APOSTROPHE + raw : raw;
+    if (!/[\u0022,\r\n]/.test(defused)) return defused;
+    return QUOTE + defused.split(QUOTE).join(QUOTE + QUOTE) + QUOTE;
 }
 
 export const LINK_PREVIEW_CSV_HEADER = ['group', 'sku', 'barcode', 'name', 'ravenpos_count', 'shopify_count'] as const;
@@ -391,6 +445,31 @@ export function formatWhen(iso: string | null | undefined): string {
 }
 
 /** The newest recovery point saved from the setup steps (not one made automatically before an enable or a restore). */
-export function latestSetupSnapshot<T extends { note: string | null }>(batches: T[]): T | null {
-    return batches.find((b) => !b.note) ?? null;
+export function latestSetupSnapshot<T extends { kind: string; createdAt: string }>(batches: T[]): T | null {
+    return [...batches].filter((b) => b.kind === 'setup').sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1))[0] ?? null;
+}
+
+/** When a running sync last had a completed check against Shopify: more than this long ago is worth a warning. */
+export const CHECK_STALE_MINUTES = 45;
+
+/** True when sync is running but the checks against Shopify look stopped (never done, or too long ago). */
+export function checksMayHaveStopped(status: SyncStatus | null, nowMs: number): boolean {
+    if (!status?.config || status.config.sync_paused) return false;
+    if (!status.last_reconcile_run_at) return true;
+    const last = Date.parse(status.last_reconcile_run_at);
+    return Number.isNaN(last) || nowMs - last > CHECK_STALE_MINUTES * 60_000;
+}
+
+/** The reversal preview split by whether the item has sync on (both counts move) or not (only Shopify moves). */
+export function reversalSummary(rows: ReversalRow[]) {
+    const part = (on: boolean) => {
+        const list = rows.filter((r) => r.syncEnabled === on);
+        return { count: list.length, net: list.reduce((sum, r) => sum + r.delta, 0) };
+    };
+    return { syncOn: part(true), syncOff: part(false) };
+}
+
+/** The label of the button that carries on after an enable call stopped early: it says how many items are left. */
+export function continueEnablingLabel(remaining: number): string {
+    return `Continue enabling ${remaining} remaining ${remaining === 1 ? 'item' : 'items'}`;
 }

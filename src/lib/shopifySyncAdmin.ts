@@ -4,6 +4,12 @@
 // every call goes through a builder below, and tests/shopify/adminPageContract.test.ts feeds each builder's
 // output through the server's own validateAdminRequest.
 
+// The shapes the server answers with come straight from the server's own types, so a change there fails the type check here.
+import type { ReversalPreviewRow } from '../../supabase/functions/_shared/shopifySync/admin.ts';
+import type { LinkPreview } from '../../supabase/functions/_shared/shopifySync/matching.ts';
+import type { ReconcileResult, ReconcileRow } from '../../supabase/functions/_shared/shopifySync/reconcile.ts';
+import type { ShopifyVariantRow } from '../../supabase/functions/_shared/shopifySync/types.ts';
+
 export const ADMIN_FUNCTION_NAME = 'shopify-sync-admin';
 
 /** Pilot size: the first enable is limited to this many items. */
@@ -31,7 +37,7 @@ export type AdminActionParams = {
     enable_items: { itemIds: string[] };
     pause: { reason: string };
     resume_preview: Record<string, never>;
-    resume_confirm: Record<string, never>;
+    resume_confirm: { previewHash: string };
     retry_outbox: { id: string };
     resolve_outbox: { id: string; resolution: OutboxResolution };
     void_outbox: { id: string; reason: string };
@@ -53,49 +59,13 @@ export const ADMIN_ACTION_NAMES = [
 // Server answers
 // ---------------------------------------------------------------------------
 
-export type ShopifyVariant = {
-    productId: string;
-    variantId: string;
-    inventoryItemId: string;
-    barcode: string | null;
-    sku: string | null;
-    title: string;
-    tracked: boolean;
-    available: number | null;
-    levelUpdatedAt: string | null;
-};
-export type PreviewItem = { id: string; sku: string; name: string; quantity: number };
-export type LinkPreviewData = {
-    matched: { item: PreviewItem; variant: ShopifyVariant }[];
-    ravenOnly: PreviewItem[];
-    shopifyOnly: ShopifyVariant[];
-    duplicateBarcodes: { barcode: string; variants: ShopifyVariant[]; item: PreviewItem | null }[];
-    untracked: { item: PreviewItem; variant: ShopifyVariant }[];
-};
+export type ShopifyVariant = ShopifyVariantRow;
+export type LinkPreviewData = LinkPreview;
+export type PreviewItem = LinkPreview['ravenOnly'][number];
 export type SkipReason = 'wrong_vendor' | 'not_linked' | 'untracked' | 'already_enabled' | 'missing_in_shopify' | 'not_attempted';
-export type ReconcileRowData = {
-    itemId: string;
-    inventoryItemId: string;
-    sku: string;
-    name: string;
-    ravenposQuantity: number;
-    shopifyAvailable: number | null;
-    undelivered: number;
-    expected: number | null;
-    busy: boolean;
-    missingInShopify: boolean;
-    levelUpdatedAt: string | null;
-};
-export type ResumeResult = {
-    corrections: ReconcileRowData[];
-    applied: number;
-    skipped: number;
-    errors: number;
-    breakerTripped: boolean;
-    webhookRecreated: boolean;
-    stopped: 'paused' | 'no_config' | 'scope' | 'all_missing' | null;
-};
-export type ReversalRow = { id: string; itemId: string; sku: string; name: string; delta: number; sentAt: string; reason: string | null };
+export type ReconcileRowData = ReconcileRow;
+export type ResumeResult = ReconcileResult;
+export type ReversalRow = ReversalPreviewRow;
 
 export type AdminActionResult = {
     locations: { scopesOk: boolean; locations: { id: string; name: string }[] };
@@ -175,8 +145,11 @@ export function buildSaveConfigParams(storeInput: string, location: { id: string
 export const buildLinkPreviewParams = (): AdminActionParams['link_preview'] => ({});
 export const buildSnapshotParams = (): AdminActionParams['snapshot'] => ({});
 export const buildResumePreviewParams = (): AdminActionParams['resume_preview'] => ({});
-// The server's resume confirmation takes no parameters: it recomputes the corrections itself (see the report).
-export const buildResumeConfirmParams = (): AdminActionParams['resume_confirm'] => ({});
+/** The fingerprint the preview returned: the server applies only the corrections that preview showed. */
+export function buildResumeConfirmParams(previewHash: string | null): AdminActionParams['resume_confirm'] {
+    if (!previewHash || !SHA256_HEX.test(previewHash)) throw new AdminParamsError('Preview the corrections first.');
+    return { previewHash };
+}
 
 export function buildLinkParams(batchId: string | null, previewHash: string | null): AdminActionParams['link'] {
     if (!batchId) throw new AdminParamsError('Save a recovery point first.');
@@ -261,7 +234,7 @@ export const ADMIN_CALL_EXAMPLES: { action: AdminAction; exampleParams: Record<s
     { action: 'enable_items', exampleParams: buildEnableItemsParams([EXAMPLE_ID], 'batch') },
     { action: 'pause', exampleParams: buildPauseParams('Checking counts') },
     { action: 'resume_preview', exampleParams: buildResumePreviewParams() },
-    { action: 'resume_confirm', exampleParams: buildResumeConfirmParams() },
+    { action: 'resume_confirm', exampleParams: buildResumeConfirmParams('b'.repeat(64)) },
     { action: 'retry_outbox', exampleParams: buildRetryParams(EXAMPLE_ID) },
     { action: 'resolve_outbox', exampleParams: buildResolveParams(EXAMPLE_ID, 'delivered') },
     { action: 'resolve_outbox', exampleParams: buildResolveParams(EXAMPLE_ID, 'resend') },

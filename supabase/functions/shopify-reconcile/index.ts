@@ -7,7 +7,7 @@ import { corsHeaders } from '../_shared/cors.ts'
 import { createReconcileDeps } from '../_shared/shopifyReconcileDeps.ts'
 import { authoriseSyncRequest } from '../_shared/shopifyRequestAuth.ts'
 import { createServiceClient, createSyncDb } from '../_shared/shopifySync/db.ts'
-import { resolveReconcileMode, runReconcile } from '../_shared/shopifySync/reconcile.ts'
+import { PreviewOutOfDateError, previewHashFromBody, resolveReconcileMode, runReconcile } from '../_shared/shopifySync/reconcile.ts'
 
 const headers = { ...corsHeaders, 'Access-Control-Allow-Methods': 'POST, OPTIONS', 'Content-Type': 'application/json' }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers })
@@ -26,7 +26,8 @@ Deno.serve(async (req) => {
         if (!caller) return json({ error: 'Unauthorized' }, 401)
 
         // The cron secret may only ever run the scheduled mode, whatever the body says.
-        const resolved = resolveReconcileMode(caller, caller === 'admin' ? await req.text() : '')
+        const bodyText = caller === 'admin' ? await req.text() : ''
+        const resolved = resolveReconcileMode(caller, bodyText)
         if ('error' in resolved) return json({ error: resolved.error }, 400)
         const mode = resolved.mode
 
@@ -37,7 +38,14 @@ Deno.serve(async (req) => {
             return json({ corrections: [], applied: 0, skipped: 0, errors: 0, breakerTripped: false, webhookRecreated: false, stopped: 'no_config' })
         }
 
-        const result = await runReconcile(createReconcileDeps(baseDb, config), mode)
+        // A confirmed run must name the preview it confirms (the fingerprint the preview returned).
+        let result
+        try {
+            result = await runReconcile(createReconcileDeps(baseDb, config), mode, { previewHash: previewHashFromBody(bodyText) })
+        } catch (error) {
+            if (error instanceof PreviewOutOfDateError) return json({ error: 'Preview is out of date \u2014 preview again' }, 400)
+            throw error
+        }
 
         // Item names and SKUs go to an admin only; cron gets counts.
         if (caller !== 'admin') {

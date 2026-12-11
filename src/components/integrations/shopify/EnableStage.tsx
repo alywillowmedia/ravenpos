@@ -3,7 +3,7 @@ import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { PILOT_SIZE, buildEnableItemsParams, nextEnableBatch, type AdminActionResult } from '../../../lib/shopifySyncAdmin';
-import { formatWhen, skipReasonText } from '../../../lib/shopifySyncView';
+import { continueEnablingLabel, formatWhen, skipReasonText } from '../../../lib/shopifySyncView';
 import { ActionError, ConfirmDialog, Notice } from './shared';
 import { itemLabel, scrollToResume, useSectionAction } from './sectionHelpers';
 
@@ -51,6 +51,9 @@ export function EnableStage({ sync, mode, onOutcome }: { sync: ShopifySync; mode
                     <p className="mt-2 text-sm font-medium text-[var(--color-foreground)]">
                         {selected.length} of {PILOT_SIZE} selected
                     </p>
+                    {sync.linkedItemsCapped && (
+                        <Notice tone="warning">There are more linked items than this page can list. Only the first {items.length} are shown; enable these, then come back for the rest.</Notice>
+                    )}
                     {items.length === 0 ? (
                         <p className="mt-2 text-sm text-[var(--color-muted)]">No linked items are waiting.</p>
                     ) : (
@@ -74,8 +77,12 @@ export function EnableStage({ sync, mode, onOutcome }: { sync: ShopifySync; mode
                 </>
             ) : (
                 <p className="text-sm text-[var(--color-muted)]">
-                    Turns sync on for the {items.length} linked items that do not have it yet. A new recovery point is saved first. If the call runs out of time, you can continue.
+                    Turns sync on for the {rest.batch.length} linked items that do not have it yet{rest.remaining > 0 ? `, in rounds (${rest.remaining} more are left for the next round)` : ''}. A new recovery
+                    point is saved first. If the call runs out of time, you can continue.
                 </p>
+            )}
+            {mode === 'rest' && sync.linkedItemsCapped && (
+                <Notice tone="warning">There are more linked items than this page can list, so the count here is only part of them. Enable these, then come back for the rest.</Notice>
             )}
             <div className="mt-3">
                 <Button onClick={() => setAsking(true)} disabled={act.anyBusy || ids.length === 0}>
@@ -145,7 +152,7 @@ export function EnableOutcomePanel({ sync, outcome, onOutcome }: { sync: Shopify
             {notTried.length > 0 && (
                 <div className="mt-3">
                     <Button onClick={() => void continueEnabling()} disabled={act.anyBusy} isLoading={act.pending === 'enable_items'}>
-                        Continue enabling ({notTried.length} left)
+                        {continueEnablingLabel(notTried.length)}
                     </Button>
                 </div>
             )}

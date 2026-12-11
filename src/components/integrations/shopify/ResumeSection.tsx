@@ -17,7 +17,7 @@ function willApply(row: ReconcileRowData): boolean {
 export function ResumeSection({ sync }: { sync: ShopifySync }) {
     const act = useSectionAction(sync);
     const [preview, setPreview] = useState<Preview | null>(null);
-    const [applied, setApplied] = useState<{ result: Applied; previewed: number } | null>(null);
+    const [applied, setApplied] = useState<Applied | null>(null);
     const [asking, setAsking] = useState(false);
     const config = sync.status?.config ?? null;
     const paused = config?.sync_paused !== false;
@@ -36,18 +36,18 @@ export function ResumeSection({ sync }: { sync: ShopifySync }) {
     };
 
     const confirm = async () => {
-        const previewed = rows.length;
-        const { data } = await act.run('resume_confirm', () => buildResumeConfirmParams());
+        // The fingerprint of the preview the owner saw: the server applies only that, or nothing.
+        const { data, error } = await act.run('resume_confirm', () => buildResumeConfirmParams(preview?.previewHash ?? null));
         setAsking(false);
         if (data) {
             // Whatever happened, the next confirmation needs a fresh preview.
-            setApplied({ result: data, previewed });
+            setApplied(data);
+            setPreview(null);
+        } else if (error && /out of date/i.test(error)) {
+            // Things changed since the preview: nothing was applied. The old list is no longer true, so it goes.
             setPreview(null);
         }
     };
-
-    const processed = applied ? applied.result.applied + applied.result.skipped + applied.result.errors : 0;
-    const changedSincePreview = applied ? applied.result.corrections.length !== applied.previewed : false;
 
     return (
         <Section
@@ -94,19 +94,14 @@ export function ResumeSection({ sync }: { sync: ShopifySync }) {
 
             {applied && (
                 <div className="mt-4">
-                    <Notice tone={applied.result.errors > 0 || applied.result.stopped || applied.result.breakerTripped ? 'warning' : 'success'}>
-                        {applied.result.applied} corrections applied, {applied.result.skipped} skipped, {applied.result.errors} failed.{' '}
-                        {paused ? 'Sync is still paused.' : 'Sync is running again.'} {stopReasonText(applied.result.stopped) ?? ''}
+                    <Notice tone={applied.errors > 0 || applied.stopped || applied.breakerTripped ? 'warning' : 'success'}>
+                        {applied.applied} corrections applied, {applied.skipped} skipped, {applied.errors} failed.{' '}
+                        {paused ? 'Sync is still paused.' : 'Sync is running again.'} {stopReasonText(applied.stopped) ?? ''}
                     </Notice>
-                    {changedSincePreview && (
-                        <Notice tone="warning">
-                            Things changed since the preview: it listed {applied.previewed} items, but {applied.result.corrections.length} were checked and {processed} were processed. Preview again before
-                            applying anything else.
-                        </Notice>
-                    )}
                 </div>
             )}
             <ActionError message={asking ? null : act.error} />
+            {preview === null && act.error && /out of date/i.test(act.error) && paused && <p className="mt-2 text-sm text-[var(--color-muted)]">Nothing was applied and sync is still paused. Preview the corrections again.</p>}
 
             <ConfirmDialog
                 isOpen={asking}
@@ -114,7 +109,7 @@ export function ResumeSection({ sync }: { sync: ShopifySync }) {
                 lines={[
                     `${applicable.length} of ${rows.length} previewed items will be brought in line with Shopify.`,
                     `${differing.length} of them differ from the RavenPOS count today.`,
-                    'Sync resumes only if every correction goes through. The server checks Shopify again when you confirm, so the final numbers can differ from this preview.',
+                    'Sync resumes only if every correction goes through. If anything changed since this preview, nothing is applied and you will be asked to preview again.',
                 ]}
                 confirmLabel={`Apply ${applicable.length} corrections and resume`}
                 onConfirm={() => void confirm()}

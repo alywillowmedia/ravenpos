@@ -14,19 +14,19 @@ import {
     ALERT_COLUMNS,
     ALERT_LIMIT,
     LINKED_ITEM_COLUMNS,
-    LINKED_ITEM_LIMIT,
     QUEUE_COLUMNS,
     QUEUE_LIMIT,
-    QUEUE_STATUSES_SHOWN,
+    QUEUE_STATUSES_READ,
     SNAPSHOT_BATCH_LIMIT,
-    SNAPSHOT_COLUMNS,
+    fetchAllPages,
+    linkedItemsFilter,
     type ActivityRow,
     type AlertRow,
     type LinkedItem,
     type QueueRow,
     type SnapshotBatch,
 } from '../lib/shopifySyncQueries';
-import { parseStatus, type SyncStatus } from '../lib/shopifySyncView';
+import { isListedInQueue, parseStatus, type SyncStatus } from '../lib/shopifySyncView';
 
 export type { AdminAction, AdminActionParams, AdminActionResult, RunResult } from '../lib/shopifySyncAdmin';
 export type { ActivityRow, AlertRow, LinkedItem, QueueRow, SnapshotBatch } from '../lib/shopifySyncQueries';
@@ -41,9 +41,10 @@ type Loaded = {
     log: ActivityRow[];
     snapshots: SnapshotBatch[];
     linkedItems: LinkedItem[];
+    linkedItemsCapped: boolean;
 };
 
-const EMPTY: Loaded = { status: null, alerts: [], outbox: [], log: [], snapshots: [], linkedItems: [] };
+const EMPTY: Loaded = { status: null, alerts: [], outbox: [], log: [], snapshots: [], linkedItems: [], linkedItemsCapped: false };
 
 async function loadStatus(): Promise<SyncStatus | null> {
     const { data, error } = await supabase.rpc('shopify_sync_status');
@@ -66,11 +67,11 @@ async function loadQueue(): Promise<QueueRow[]> {
     const { data, error } = await supabase
         .from('shopify_outbox')
         .select(QUEUE_COLUMNS)
-        .in('status', [...QUEUE_STATUSES_SHOWN])
+        .in('status', [...QUEUE_STATUSES_READ])
         .order('created_at', { ascending: false })
         .limit(QUEUE_LIMIT);
     if (error) throw new Error(error.message);
-    return (data ?? []) as unknown as QueueRow[];
+    return ((data ?? []) as unknown as QueueRow[]).filter(isListedInQueue);
 }
 
 async function loadActivity(): Promise<ActivityRow[]> {
@@ -83,41 +84,34 @@ async function loadActivity(): Promise<ActivityRow[]> {
     return (data ?? []) as unknown as ActivityRow[];
 }
 
-/** Items that are linked to a Shopify product but do not have sync on yet (only the synced vendor's items can be linked). */
-async function loadLinkedItems(): Promise<LinkedItem[]> {
-    const { data, error } = await supabase
-        .from('items')
-        .select(LINKED_ITEM_COLUMNS)
-        .not('shopify_inventory_item_id', 'is', null)
-        .or('sync_enabled.is.null,sync_enabled.eq.false')
-        .order('sku', { ascending: true })
-        .limit(LINKED_ITEM_LIMIT);
-    if (error) throw new Error(error.message);
-    return (data ?? []) as unknown as LinkedItem[];
+/** The synced vendor's items that are linked to a Shopify product but do not have sync on yet, every page of them. */
+async function loadLinkedItems(): Promise<{ rows: LinkedItem[]; capped: boolean }> {
+    return fetchAllPages(async (from, to) => {
+        const { data, error } = await supabase
+            .from('items')
+            .select(LINKED_ITEM_COLUMNS)
+            .match(linkedItemsFilter())
+            .not('shopify_inventory_item_id', 'is', null)
+            .or('sync_enabled.is.null,sync_enabled.eq.false')
+            .order('sku', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, to);
+        if (error) throw new Error(error.message);
+        return (data ?? []) as unknown as LinkedItem[];
+    });
 }
 
-/** Recovery points, newest first. One small read per point: the table holds one row per item per point. */
+/** Recovery points, newest first, from the database function (one row per point; the newest setup point is always included). */
 async function loadSnapshots(): Promise<SnapshotBatch[]> {
-    const found: { batchId: string; createdAt: string; note: string | null }[] = [];
-    for (let i = 0; i < SNAPSHOT_BATCH_LIMIT; i++) {
-        let q = supabase.from('shopify_sync_snapshots').select(SNAPSHOT_COLUMNS).order('created_at', { ascending: false }).limit(1);
-        if (found.length > 0) q = q.not('batch_id', 'in', `(${found.map((f) => f.batchId).join(',')})`);
-        const { data, error } = await q;
-        if (error) throw new Error(error.message);
-        const row = (data ?? [])[0] as { batch_id: string; created_at: string; note: string | null } | undefined;
-        if (!row) break;
-        found.push({ batchId: row.batch_id, createdAt: row.created_at, note: row.note ?? null });
-    }
-    return Promise.all(
-        found.map(async (f) => {
-            const { count, error } = await supabase
-                .from('shopify_sync_snapshots')
-                .select('id', { count: 'exact', head: true })
-                .eq('batch_id', f.batchId);
-            if (error) throw new Error(error.message);
-            return { ...f, items: count ?? 0 };
-        }),
-    );
+    const { data, error } = await supabase.rpc('shopify_snapshot_batches', { p_limit: SNAPSHOT_BATCH_LIMIT });
+    if (error) throw new Error(error.message);
+    return ((data ?? []) as { batch_id: string; created_at: string; kind: string; note: string | null; item_count: number }[]).map((r) => ({
+        batchId: r.batch_id,
+        createdAt: r.created_at,
+        kind: r.kind,
+        note: r.note ?? null,
+        items: Number(r.item_count) || 0,
+    }));
 }
 
 /**
@@ -139,10 +133,14 @@ export function useShopifySync() {
         };
     }, []);
 
+    const latestRefresh = useRef(0);
+
     const refresh = useCallback(async () => {
+        const mine = ++latestRefresh.current;
         // Each part is read on its own, so a failing table does not hide the rest.
         const parts = await Promise.allSettled([loadStatus(), loadAlerts(), loadQueue(), loadActivity(), loadSnapshots(), loadLinkedItems()]);
-        if (!mounted.current) return;
+        // A newer refresh has started since this one did: its answer is the fresher one, so this one is dropped.
+        if (!mounted.current || mine !== latestRefresh.current) return;
         const failed = parts.filter((p): p is PromiseRejectedResult => p.status === 'rejected');
         setLoaded((prev) => ({
             status: parts[0].status === 'fulfilled' ? parts[0].value : prev.status,
@@ -150,7 +148,8 @@ export function useShopifySync() {
             outbox: parts[2].status === 'fulfilled' ? parts[2].value : prev.outbox,
             log: parts[3].status === 'fulfilled' ? parts[3].value : prev.log,
             snapshots: parts[4].status === 'fulfilled' ? parts[4].value : prev.snapshots,
-            linkedItems: parts[5].status === 'fulfilled' ? parts[5].value : prev.linkedItems,
+            linkedItems: parts[5].status === 'fulfilled' ? parts[5].value.rows : prev.linkedItems,
+            linkedItemsCapped: parts[5].status === 'fulfilled' ? parts[5].value.capped : prev.linkedItemsCapped,
         }));
         setError(failed.length === 0 ? null : `Some information could not be loaded: ${failed[0].reason instanceof Error ? failed[0].reason.message : 'unknown error'}`);
         setIsLoading(false);
@@ -191,6 +190,7 @@ export function useShopifySync() {
         log: loaded.log,
         snapshots: loaded.snapshots,
         linkedItems: loaded.linkedItems,
+        linkedItemsCapped: loaded.linkedItemsCapped,
         isLoading,
         error,
         busy,

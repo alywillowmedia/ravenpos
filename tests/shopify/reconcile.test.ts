@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
     BREAKER_LIMIT,
+    PreviewOutOfDateError,
     ensureInventoryWebhook,
+    hashCorrections,
+    previewHashFromBody,
     resolveReconcileMode,
     runReconcile,
     type ReconcileDeps,
@@ -132,10 +135,25 @@ function setup(opts: {
     const callsTo = (fn: string) => calls.filter((c) => c.fn === fn);
     const alertKinds = () => inserts.filter((i) => i.table === 'shopify_sync_alerts').map((i) => i.row.kind);
     const shopifyCalls = () => events.filter((e) => e.startsWith('shopify:'));
-    return { deps, shopify, calls, callsTo, inserts, updates, events, alertKinds, shopifyCalls, emails, db };
+    // The fingerprint a preview of this exact situation would return (what the admin page sends back on confirm).
+    const matchingHash = () => {
+        const vs = opts.variants ?? (opts.cands ?? []).map((_, i) => variant(i + 1));
+        return hashCorrections(
+            (opts.cands ?? []).map((c) => ({
+                itemId: c.item_id,
+                ravenposQuantity: c.ravenpos_quantity,
+                shopifyAvailable: c.shopify_available,
+                expected: c.expected,
+                missingInShopify: c.missing_in_shopify,
+                levelUpdatedAt: vs.find((v) => v.inventoryItemId === c.shopify_inventory_item_id)?.levelUpdatedAt ?? null,
+            })),
+        );
+    };
+    return { deps, shopify, calls, callsTo, inserts, updates, events, alertKinds, shopifyCalls, emails, db, matchingHash };
 }
 
-const run = (t: ReturnType<typeof setup>, mode: ReconcileMode) => runReconcile(t.deps, mode);
+const run = async (t: ReturnType<typeof setup>, mode: ReconcileMode) =>
+    mode === 'confirmed' ? runReconcile(t.deps, mode, { previewHash: await t.matchingHash() }) : runReconcile(t.deps, mode);
 
 describe('runReconcile corrections', () => {
     it('applies three quiet mismatches with source reconcile', async () => {
@@ -594,5 +612,156 @@ describe('resolveReconcileMode', () => {
         for (const body of ['{oops', '', '{}', '{"mode":"nuke"}', '{"mode":1}', 'null', '[]']) {
             expect(resolveReconcileMode('admin', body)).toHaveProperty('error');
         }
+    });
+});
+
+describe('hashCorrections', () => {
+    const row = (n: number, over: Record<string, unknown> = {}) => ({
+        itemId: `item-${n}`, ravenposQuantity: 1, shopifyAvailable: 5, expected: 5, missingInShopify: false, levelUpdatedAt: '2026-12-10T11:00:00Z', ...over,
+    });
+
+    it('is the same for the same corrections in a different order', async () => {
+        expect(await hashCorrections([row(1), row(2), row(3)])).toBe(await hashCorrections([row(3), row(1), row(2)]));
+    });
+
+    it('changes when one value differs (RavenPOS count, target, or which rows are skipped)', async () => {
+        const base = await hashCorrections([row(1), row(2)]);
+        expect(await hashCorrections([row(1), row(2, { ravenposQuantity: 2 })])).not.toBe(base);
+        expect(await hashCorrections([row(1), row(2, { shopifyAvailable: 6, expected: 6 })])).not.toBe(base);
+        expect(await hashCorrections([row(1), row(2, { expected: 7 })])).not.toBe(base);
+        expect(await hashCorrections([row(1), row(2, { missingInShopify: true })])).not.toBe(base);
+        expect(await hashCorrections([row(1), row(2, { levelUpdatedAt: null })])).not.toBe(base);
+        expect(await hashCorrections([row(1), row(3)])).not.toBe(base);
+        expect(await hashCorrections([row(1)])).not.toBe(base);
+    });
+
+    it('does not depend on the Shopify timestamp itself', async () => {
+        expect(await hashCorrections([row(1, { levelUpdatedAt: '2026-12-10T12:00:00Z' })])).toBe(await hashCorrections([row(1)]));
+    });
+
+    it('has a defined hash for no corrections, different from any non-empty set', async () => {
+        const empty = await hashCorrections([]);
+        expect(empty).toMatch(/^[0-9a-f]{64}$/);
+        expect(empty).toBe(await hashCorrections([]));
+        expect(empty).not.toBe(await hashCorrections([row(1)]));
+    });
+});
+
+describe('confirmed run is tied to its preview', () => {
+    it('preview returns the fingerprint the confirm needs', async () => {
+        const t = setup({ cands: many(3), cfg: { ...baseConfig, syncPaused: true } });
+        const res = await runReconcile(t.deps, 'preview');
+        expect(res.previewHash).toBe(await t.matchingHash());
+        const empty = setup({ cands: [] });
+        expect((await runReconcile(empty.deps, 'preview')).previewHash).toBe(await hashCorrections([]));
+    });
+
+    it('a matching fingerprint applies exactly those corrections and resumes', async () => {
+        const t = setup({ cands: many(3), cfg: { ...baseConfig, syncPaused: true } });
+        const hash = (await runReconcile(setup({ cands: many(3) }).deps, 'preview')).previewHash!;
+        const res = await runReconcile(t.deps, 'confirmed', { previewHash: hash });
+        expect(res.applied).toBe(3);
+        expect(t.callsTo('set_shopify_sync_paused').map((c) => c.args)).toEqual([{ p_paused: false, p_reason: null }]);
+    });
+
+    it('a stale fingerprint applies nothing, stays paused and raises no alert', async () => {
+        const t = setup({ cands: [...many(2), cand(3, { missing_in_shopify: true, shopify_available: null, expected: null })], cfg: { ...baseConfig, syncPaused: true }, linked: 3 });
+        const stale = await hashCorrections([]);
+        await expect(runReconcile(t.deps, 'confirmed', { previewHash: stale })).rejects.toBeInstanceOf(PreviewOutOfDateError);
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+        expect(t.callsTo('set_shopify_sync_paused')).toEqual([]);
+        expect(t.alertKinds()).toEqual([]);
+        expect(t.inserts).toEqual([]);
+        expect(t.emails).toEqual([]);
+        expect(t.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+        expect(t.shopify.listWebhookSubscriptions).not.toHaveBeenCalled();
+    });
+
+    it('a changed RavenPOS count since the preview makes the confirmation stale', async () => {
+        const previewed = setup({ cands: many(2) });
+        const hash = (await runReconcile(previewed.deps, 'preview')).previewHash!;
+        const now = setup({ cands: [cand(1), cand(2, { ravenpos_quantity: 0 })], cfg: { ...baseConfig, syncPaused: true } });
+        await expect(runReconcile(now.deps, 'confirmed', { previewHash: hash })).rejects.toBeInstanceOf(PreviewOutOfDateError);
+        expect(now.callsTo('apply_shopify_inventory_level')).toEqual([]);
+    });
+
+    it('a missing fingerprint is refused before anything is applied', async () => {
+        const t = setup({ cands: many(2), cfg: { ...baseConfig, syncPaused: true } });
+        await expect(runReconcile(t.deps, 'confirmed')).rejects.toBeInstanceOf(PreviewOutOfDateError);
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+    });
+
+    it('with nothing to correct, resuming still needs a preview', async () => {
+        const t = setup({ cands: [], cfg: { ...baseConfig, syncPaused: true } });
+        await expect(runReconcile(t.deps, 'confirmed')).rejects.toBeInstanceOf(PreviewOutOfDateError);
+        const ok = await runReconcile(t.deps, 'confirmed', { previewHash: await hashCorrections([]) });
+        expect(ok.applied).toBe(0);
+        expect(t.callsTo('set_shopify_sync_paused').map((c) => c.args)).toEqual([{ p_paused: false, p_reason: null }]);
+    });
+
+    it('scheduled runs ignore any fingerprint and are unchanged', async () => {
+        const t = setup({ cands: many(3) });
+        const res = await runReconcile(t.deps, 'scheduled');
+        expect(res.applied).toBe(3);
+        expect(res.previewHash).toBeNull();
+    });
+});
+
+describe('previewHashFromBody', () => {
+    it('reads a valid fingerprint from an admin body and nothing else', () => {
+        const hash = 'a'.repeat(64);
+        expect(previewHashFromBody(JSON.stringify({ mode: 'confirmed', previewHash: hash }))).toBe(hash);
+        for (const body of ['', 'nope', '{}', '{"previewHash":5}', '{"previewHash":"abc"}', `{"previewHash":"${'A'.repeat(64)}"}`]) {
+            expect(previewHashFromBody(body)).toBeUndefined();
+        }
+    });
+});
+
+describe('the last completed check is stamped', () => {
+    it('a completed scheduled run marks once, after the corrections', async () => {
+        const t = setup({ cands: many(2) });
+        await run(t, 'scheduled');
+        expect(t.callsTo('shopify_mark_reconcile_run')).toHaveLength(1);
+        expect(t.events.indexOf('rpc:shopify_mark_reconcile_run')).toBeGreaterThan(t.events.lastIndexOf('rpc:apply_shopify_inventory_level'));
+    });
+
+    it('a completed confirmed run marks once', async () => {
+        const t = setup({ cands: many(2), cfg: { ...baseConfig, syncPaused: true } });
+        await run(t, 'confirmed');
+        expect(t.callsTo('shopify_mark_reconcile_run')).toHaveLength(1);
+    });
+
+    it('a run with nothing to correct still counts as a completed check', async () => {
+        const t = setup({ cands: [] });
+        await run(t, 'scheduled');
+        expect(t.callsTo('shopify_mark_reconcile_run')).toHaveLength(1);
+    });
+
+    it('does not mark on a preview, on a paused scheduled run, or when Shopify could not be read', async () => {
+        const preview = setup({ cands: many(2) });
+        await run(preview, 'preview');
+        expect(preview.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+        const paused = setup({ cands: many(2), cfg: { ...baseConfig, syncPaused: true } });
+        await run(paused, 'scheduled');
+        expect(paused.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+        const failing = setup({ cands: many(2), shopify: { listVariants: vi.fn(async () => { throw new Error('network'); }) } });
+        await expect(run(failing, 'scheduled')).rejects.toThrow('network');
+        expect(failing.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+    });
+
+    it('does not mark when the run stops on the scope check or on the all-missing guard', async () => {
+        const scope = setup({ cands: many(2), shopify: { assertScopes: vi.fn(async () => { throw new ShopifyScopeError('extra'); }) } });
+        await run(scope, 'scheduled');
+        expect(scope.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+        const gone = (n: number) => cand(n, { missing_in_shopify: true, shopify_available: null, expected: null });
+        const missing = setup({ cands: [gone(1), gone(2)], variants: [variant(99)], linked: 2 });
+        await run(missing, 'scheduled');
+        expect(missing.callsTo('shopify_mark_reconcile_run')).toEqual([]);
+    });
+
+    it('a failing stamp does not fail the run', async () => {
+        const t = setup({ cands: many(1), rpc: (fn) => { if (fn === 'shopify_mark_reconcile_run') throw new Error('db'); } });
+        const res = await run(t, 'scheduled');
+        expect(res.applied).toBe(1);
     });
 });

@@ -33,7 +33,51 @@ export type ReconcileResult = {
     webhookRecreated: boolean;
     /** Why the run stopped before changing anything, when it did. */
     stopped: 'paused' | 'no_config' | 'scope' | 'all_missing' | null;
+    /** Preview only: the fingerprint of these corrections. A confirmed run must send it back (see hashCorrections). */
+    previewHash: string | null;
 };
+
+/** The confirmed run found different corrections than the preview the admin saw: nothing was applied. */
+export class PreviewOutOfDateError extends Error {
+    constructor() {
+        super('Preview is out of date');
+        this.name = 'PreviewOutOfDateError';
+    }
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** The fingerprint an admin body carries for a confirmed run; undefined when absent or malformed. */
+export function previewHashFromBody(bodyText: string): string | undefined {
+    try {
+        const hash = (JSON.parse(bodyText) as { previewHash?: unknown } | null)?.previewHash;
+        return typeof hash === 'string' && SHA256_HEX.test(hash) ? hash : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+export type FingerprintRow = Pick<ReconcileRow, 'itemId' | 'ravenposQuantity' | 'shopifyAvailable' | 'expected' | 'missingInShopify' | 'levelUpdatedAt'>;
+
+/**
+ * SHA-256 hex over the corrections a confirmed run would apply (item, RavenPOS count now, Shopify count and the count
+ * RavenPOS should end at) and the ids of the rows it cannot correct, each list sorted, so the order of the rows does not
+ * matter. An empty set has a defined hash. Busy rows are included (a confirmed run applies them) and the busy flag itself is not.
+ */
+export async function hashCorrections(rows: FingerprintRow[]): Promise<string> {
+    const apply: string[] = [];
+    const skipped: string[] = [];
+    for (const r of rows) {
+        if (!r.missingInShopify && r.shopifyAvailable != null && r.levelUpdatedAt != null) {
+            apply.push(`apply ${r.itemId} ${r.ravenposQuantity} ${r.shopifyAvailable} ${r.expected ?? 'none'}`);
+        } else {
+            skipped.push(`skip ${r.itemId}`);
+        }
+    }
+    const text = ['reconcile-corrections-v1', ...apply.sort(), ...skipped.sort()].join('\n');
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 const WEBHOOK_TOPIC = 'INVENTORY_LEVELS_UPDATE';
 const MAX_SKUS_IN_ALERT = 50;
@@ -147,7 +191,7 @@ export async function ensureInventoryWebhook(
     return { recreated };
 }
 
-export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Promise<ReconcileResult> {
+export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opts: { previewHash?: string } = {}): Promise<ReconcileResult> {
     const result: ReconcileResult = {
         corrections: [],
         applied: 0,
@@ -156,6 +200,7 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
         breakerTripped: false,
         webhookRecreated: false,
         stopped: null,
+        previewHash: null,
     };
 
     const config = await deps.db.getConfig();
@@ -216,8 +261,17 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
     }));
     result.corrections = rows;
 
+    // A confirmed run applies exactly what the admin previewed: the corrections are worked out again here, before
+    // anything is applied or alerted, and a difference of any kind stops the run with sync still paused.
+    if (mode === 'confirmed' && (typeof opts.previewHash !== 'string' || (await hashCorrections(rows)) !== opts.previewHash)) {
+        throw new PreviewOutOfDateError();
+    }
+
     // Preview is read-only: the missing rows are already in the returned list.
-    if (preview) return result;
+    if (preview) {
+        result.previewHash = await hashCorrections(rows);
+        return result;
+    }
 
     const missing = rows.filter((r) => r.missingInShopify);
 
@@ -294,6 +348,13 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode): Pr
     // Webhook health never blocks corrections (they are already done).
     const hook = await ensureInventoryWebhook(deps, { onError: () => { result.errors++; }, alert });
     result.webhookRecreated = hook.recreated;
+
+    // A completed check (not a preview, not a run that stopped or could not read Shopify): when the checks last ran.
+    try {
+        await deps.db.rpc('shopify_mark_reconcile_run');
+    } catch (e) {
+        logError('could not record the completed check', e);
+    }
 
     return result;
 }
