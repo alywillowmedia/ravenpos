@@ -89,7 +89,7 @@ A third rule goes with them: **no RavenPOS item is ever deleted by this feature.
 | The sync configuration is pinned to the Alywillow vendor by a database CHECK. Pointing it at another vendor would need a new migration. | `shopify_config_consignor_is_alywillow` in `supabase/migrations/20261210120000_shopify_sync_foundation.sql` |
 | Synced is defined in one SQL function, `public.shopify_sync_consignor_id()`: the flag **and** the Alywillow vendor. Leftover flags on other vendors' items from the retired old sync are inert. | foundation migration; `src/lib/syncedQuantity.ts` (`isSyncedItem`); `tests/shopify/syncedQuantity.test.ts` pins the client constant to the migration |
 | A trigger refuses to link, enable or sync any item of another vendor, and refuses to move a linked item to another vendor. | `items_shopify_link_guard` in the foundation migration |
-| A trigger refuses client changes to the Shopify fields of items. | `items_shopify_sync_fields_guard` in `20261210123000_shopify_sync_rollout_rpcs.sql` |
+| A trigger refuses client changes to the Shopify fields of items. A second trigger makes the guard cover every sync column for every role on any other vendor's item, including the server's own key. | `items_shopify_sync_fields_guard` in `20261210123000_shopify_sync_rollout_rpcs.sql`; `items_shopify_sync_other_vendor_guard` in `20261210129000_shopify_other_vendor_guard_all_roles.sql` |
 | The quantity guard and the queue trigger act only on synced items. For every other item the quantity path is exactly what it was before. | `items_shopify_quantity_guard`, `items_shopify_outbox` in `20261210121000_shopify_sync_quantity_paths.sql` |
 | Every sync function that writes `items` filters on the configured vendor in SQL as well. | `20261210122000_shopify_sync_core_rpcs.sql`, `20261210123000_shopify_sync_rollout_rpcs.sql` |
 | The unique index on the Shopify inventory item id covers Alywillow's items only, so leftovers elsewhere cannot block or be changed. | foundation migration |
@@ -280,8 +280,9 @@ It applies these files, in this order (all under `supabase/migrations`):
 8. `20261210126000_synced_items_sell_below_zero.sql` : synced items can be sold when the count shows zero
 9. `20261210127000_shopify_admin_page_support.sql` : recovery point list, stuck-change list, `sync_log` lock-down
 10. `20261210128000_shopify_sync_settings_from_vault.sql` : reads the project address and the cron secret from Supabase Vault (release step 6)
+11. `20261210129000_shopify_other_vendor_guard_all_roles.sql` : every sync column is guarded for every role on other vendors' items; the adjust function accepts only the four known reasons
 
-`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these ten files and nothing else. If it lists any other file, or fewer than ten new ones, answer no and ask your developer.
+`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these eleven files and nothing else. If it lists any other file, or fewer than eleven new ones, answer no and ask your developer.
 
 Confirm: it finishes without an error. In the SQL editor, `select count(*) from shopify_outbox;` returns 0 and `select count(*) from shopify_config where is_active;` returns 0. If it stops with the duplicate-links message, go back to step 1a.
 

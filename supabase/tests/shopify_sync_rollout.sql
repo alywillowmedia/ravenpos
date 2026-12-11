@@ -278,7 +278,7 @@ SELECT is((SELECT shopify_available FROM public.items WHERE id = :'rz'), 42, 'se
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'ra'::uuid, -1, 'scan'), 41, 'adjust queues a delta for ra');
+SELECT is(public.adjust_synced_item_quantity(:'ra'::uuid, -1, 'scan_inventory'), 41, 'adjust queues a delta for ra');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'ra' AND status = 'pending'), 1, 'ra has one pending row');
 
@@ -444,7 +444,7 @@ SELECT is((public.enable_shopify_item_sync(:'rr'::uuid, 30, now()))->>'outcome',
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'rr'::uuid, -1, 'scan'), 29, 'rr adjusted to 29');
+SELECT is(public.adjust_synced_item_quantity(:'rr'::uuid, -1, 'scan_inventory'), 29, 'rr adjusted to 29');
 RESET ROLE;
 UPDATE public.shopify_outbox SET status = 'sent', sent_at = now() WHERE item_id = :'rr';
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE item_id = :'rr' AND status = 'sent' AND delta = -1), 1, 'rr delta marked delivered');
@@ -578,8 +578,8 @@ SELECT is((public.enable_shopify_item_sync(:'rh'::uuid, 20, now()))->>'outcome',
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'ru'::uuid, -1, 'scan'), 41, 'ru adjusted to 41');
-SELECT is(public.adjust_synced_item_quantity(:'rh'::uuid, -1, 'scan'), 19, 'rh adjusted to 19');
+SELECT is(public.adjust_synced_item_quantity(:'ru'::uuid, -1, 'scan_inventory'), 41, 'ru adjusted to 41');
+SELECT is(public.adjust_synced_item_quantity(:'rh'::uuid, -1, 'scan_inventory'), 19, 'rh adjusted to 19');
 RESET ROLE;
 INSERT INTO public.shopify_outbox (id, item_id, shopify_inventory_item_id, delta, status, had_unknown_outcome) VALUES
   ('c5000000-0000-0000-0000-0000000000b3', :'rn', 'inv-U2', -1, 'needs_review', TRUE);
@@ -671,9 +671,9 @@ SELECT is((public.enable_shopify_item_sync(:'yy'::uuid, 6, now()))->>'outcome', 
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'zz'::uuid, -1, 'scan'), 9, 'zz sold: 9');
-SELECT is(public.adjust_synced_item_quantity(:'yy'::uuid, -1, 'scan'), 5, 'yy sold: 5');
-SELECT is(public.adjust_synced_item_quantity(:'vv'::uuid, -1, 'scan'), 8, 'vv sold again: 8');
+SELECT is(public.adjust_synced_item_quantity(:'zz'::uuid, -1, 'scan_inventory'), 9, 'zz sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'yy'::uuid, -1, 'scan_inventory'), 5, 'yy sold: 5');
+SELECT is(public.adjust_synced_item_quantity(:'vv'::uuid, -1, 'scan_inventory'), 8, 'vv sold again: 8');
 RESET ROLE;
 SELECT id AS zrow FROM public.shopify_outbox WHERE item_id = :'zz' \gset
 SELECT id AS yrow FROM public.shopify_outbox WHERE item_id = :'yy' \gset
@@ -783,10 +783,10 @@ SELECT public.snapshot_shopify_sync('[]'::jsonb) AS bz \gset
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'z1'::uuid, -1, 'scan'), 9, 'z1 sold: 9');
-SELECT is(public.adjust_synced_item_quantity(:'z2'::uuid, -1, 'scan'), 9, 'z2 sold: 9');
-SELECT is(public.adjust_synced_item_quantity(:'z3'::uuid, -1, 'scan'), 9, 'z3 sold: 9');
-SELECT is(public.adjust_synced_item_quantity(:'z4'::uuid, -1, 'scan'), 9, 'z4 sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'z1'::uuid, -1, 'scan_inventory'), 9, 'z1 sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'z2'::uuid, -1, 'scan_inventory'), 9, 'z2 sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'z3'::uuid, -1, 'scan_inventory'), 9, 'z3 sold: 9');
+SELECT is(public.adjust_synced_item_quantity(:'z4'::uuid, -1, 'scan_inventory'), 9, 'z4 sold: 9');
 RESET ROLE;
 SELECT id AS z1r1 FROM public.shopify_outbox WHERE item_id = :'z1' \gset
 SELECT id AS z2r1 FROM public.shopify_outbox WHERE item_id = :'z2' \gset
@@ -806,7 +806,7 @@ SELECT is((SELECT outbox_state->0->>'status' FROM public.shopify_sync_snapshots 
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'z4'::uuid, -1, 'scan'), 9, 'z4 sold again while paused: 9');
+SELECT is(public.adjust_synced_item_quantity(:'z4'::uuid, -1, 'scan_inventory'), 9, 'z4 sold again while paused: 9');
 RESET ROLE;
 SELECT id AS z4r2 FROM public.shopify_outbox WHERE item_id = :'z4' AND id <> :'z4r1' \gset
 
@@ -834,7 +834,7 @@ SELECT public.snapshot_shopify_sync('[]'::jsonb) AS b3 \gset
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'z5'::uuid, -1, 'scan'), 9, 'R3: sale -> 9');
+SELECT is(public.adjust_synced_item_quantity(:'z5'::uuid, -1, 'scan_inventory'), 9, 'R3: sale -> 9');
 RESET ROLE;
 SELECT id AS z5r1 FROM public.shopify_outbox WHERE item_id = :'z5' \gset
 SELECT public.restore_shopify_sync_snapshot(:'b3'::uuid, TRUE) AS r3a \gset
@@ -844,7 +844,7 @@ SELECT is((SELECT quantity::text || '/' || status FROM public.items i JOIN publi
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'z5'::uuid, -1, 'scan'), 9, 'R3: sale while paused -> 9');
+SELECT is(public.adjust_synced_item_quantity(:'z5'::uuid, -1, 'scan_inventory'), 9, 'R3: sale while paused -> 9');
 RESET ROLE;
 SELECT id AS z5r2 FROM public.shopify_outbox WHERE item_id = :'z5' AND id <> :'z5r1' \gset
 SELECT public.restore_shopify_sync_snapshot(:'r3pre1'::uuid, TRUE) AS r3b \gset
@@ -927,7 +927,7 @@ SELECT is((SELECT outbox_state FROM public.shopify_sync_snapshots WHERE batch_id
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'sk'::uuid, -1, 'scan'), 4, 'sk sold: 4');
+SELECT is(public.adjust_synced_item_quantity(:'sk'::uuid, -1, 'scan_inventory'), 4, 'sk sold: 4');
 RESET ROLE;
 SELECT public.restore_shopify_sync_snapshot(:'bsk'::uuid, TRUE) AS rsk \gset
 SELECT is((SELECT status || '/' || had_unknown_outcome::text FROM public.shopify_outbox WHERE id = 'c5000000-0000-0000-0000-0000000000c3'),
@@ -1006,7 +1006,7 @@ SELECT is((public.enable_shopify_item_sync(:'ra'::uuid, 20, now()))->>'outcome',
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'ra'::uuid, -1, 'scan'), 19, 'adjust queues a new delta');
+SELECT is(public.adjust_synced_item_quantity(:'ra'::uuid, -1, 'scan_inventory'), 19, 'adjust queues a new delta');
 RESET ROLE;
 SELECT public.set_shopify_sync_paused(FALSE, NULL);
 SET LOCAL ROLE service_role;

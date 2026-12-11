@@ -89,27 +89,27 @@ RESET ROLE;
 
 -- Adjust RPC as admin.
 SET LOCAL ROLE authenticated;
-SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, -2, 'scan'), 8, 'admin adjust returns new quantity');
+SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, -2, 'scan_inventory'), 8, 'admin adjust returns new quantity');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'adjust created exactly one outbox row');
 SELECT is((SELECT delta FROM public.shopify_outbox), -2, 'outbox delta is -2');
 SELECT is((SELECT shopify_inventory_item_id FROM public.shopify_outbox), 'inv-A', 'outbox carries inventory item id');
 SELECT is((SELECT status FROM public.shopify_outbox), 'pending', 'outbox row is pending');
 SELECT is((SELECT item_id FROM public.shopify_outbox), :'synced'::uuid, 'outbox row points at the item');
-SELECT is((SELECT reason FROM public.shopify_outbox), 'scan', 'outbox row records the adjustment reason');
+SELECT is((SELECT reason FROM public.shopify_outbox), 'scan_inventory', 'outbox row records the adjustment reason');
 SELECT is(current_setting('ravenpos.quantity_reason', true), '', 'reason setting cleared after the RPC');
 
 -- Vendor of another consignor and error cases.
 SET LOCAL ROLE authenticated;
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000012', TRUE);
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'synced'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'manual_edit')$$, :'synced'),
   'P0001', 'Not allowed', 'other vendor cannot adjust');
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000013', TRUE);
-SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, 1, 'own vendor'), 9, 'owning vendor can adjust');
+SELECT is(public.adjust_synced_item_quantity(:'synced'::uuid, 1, 'manual_edit'), 9, 'owning vendor can adjust');
 SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 0, 'x')$$, :'synced'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 0, 'manual_edit')$$, :'synced'),
   'P0001', 'Adjustment cannot be zero', 'zero adjustment rejected');
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'unsynced'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'manual_edit')$$, :'unsynced'),
   'P0001', 'Item is not synced with Shopify', 'unsynced item rejected');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 2, 'rejected adjustments queued nothing');
@@ -167,7 +167,7 @@ ALTER TABLE public.items DISABLE TRIGGER USER;
 UPDATE public.items SET sync_enabled = NULL WHERE id = :'unsynced';
 ALTER TABLE public.items ENABLE TRIGGER USER;
 SET LOCAL ROLE authenticated;
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'unsynced'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'manual_edit')$$, :'unsynced'),
   'P0001', 'Item is not synced with Shopify', 'NULL sync_enabled is rejected by the RPC');
 RESET ROLE;
 
@@ -196,7 +196,7 @@ SELECT lives_ok(format($$UPDATE public.items SET quantity = 7 WHERE id = %L$$, :
   'client quantity write on a legacy-flagged item of another vendor succeeds');
 SELECT lives_ok(format($$UPDATE public.items SET name = 'Qty legacy renamed', price = 12 WHERE id = %L$$, :'legacy_item'),
   'client name and price write on a legacy-flagged item succeeds');
-SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'x')$$, :'legacy_item'),
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'manual_edit')$$, :'legacy_item'),
   'P0001', 'Item is not synced with Shopify', 'adjust_synced_item_quantity refuses a legacy-flagged item');
 RESET ROLE;
 SELECT is((SELECT quantity FROM public.items WHERE id = :'legacy_item'::uuid), 7, 'legacy-flagged quantity really changed');
@@ -206,6 +206,69 @@ SELECT lives_ok(format($$UPDATE public.items SET quantity = 6 WHERE id = %L$$, :
   'service role quantity write on a legacy-flagged item succeeds');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 0, 'service role write on a legacy-flagged item queued nothing');
+
+-- ---------------------------------------------------------------------------
+-- Task 15b: the adjustment reason must be one of the four the app sends.
+-- ---------------------------------------------------------------------------
+\set reason_item 'c2000000-0000-0000-0000-000000000016'
+INSERT INTO public.items (id, consignor_id, sku, name, price, quantity, sync_enabled, shopify_inventory_item_id)
+VALUES (:'reason_item', :'aly', 'SHOPTEST-Q6', 'Qty reason item', 10, 10, TRUE, 'inv-R1');
+DELETE FROM public.shopify_outbox;
+CREATE TEMP TABLE shoptest_reason_before AS
+SELECT (SELECT quantity FROM public.items WHERE id = :'reason_item'::uuid) AS qty,
+       (SELECT COUNT(*)::int FROM public.shopify_outbox) AS outbox_rows;
+GRANT SELECT ON shoptest_reason_before TO authenticated;
+
+SET LOCAL ROLE authenticated;
+SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
+SELECT set_config('request.jwt.claim.sub', 'c3000000-0000-0000-0000-000000000011', TRUE);
+SELECT is(public.adjust_synced_item_quantity(:'reason_item'::uuid, 1, 'manual_edit'),
+  (SELECT qty FROM shoptest_reason_before) + 1, 'reason manual_edit is accepted');
+SELECT is(public.adjust_synced_item_quantity(:'reason_item'::uuid, 1, 'bulk_edit'),
+  (SELECT qty FROM shoptest_reason_before) + 2, 'reason bulk_edit is accepted');
+SELECT is(public.adjust_synced_item_quantity(:'reason_item'::uuid, 1, 'scan_inventory'),
+  (SELECT qty FROM shoptest_reason_before) + 3, 'reason scan_inventory is accepted');
+SELECT is(public.adjust_synced_item_quantity(:'reason_item'::uuid, 1, 'refund_restock'),
+  (SELECT qty FROM shoptest_reason_before) + 4, 'reason refund_restock is accepted');
+RESET ROLE;
+SELECT is((SELECT array_agg(reason ORDER BY created_at, reason) FROM (
+    SELECT reason, created_at FROM public.shopify_outbox WHERE item_id = :'reason_item'::uuid
+    ORDER BY created_at DESC, id LIMIT 4) r),
+  (SELECT array_agg(reason ORDER BY reason) FROM unnest(ARRAY['manual_edit','bulk_edit','scan_inventory','refund_restock']) AS reason),
+  'the four accepted reasons are recorded on the queued changes');
+
+CREATE TEMP TABLE shoptest_reason_mid AS
+SELECT (SELECT quantity FROM public.items WHERE id = :'reason_item'::uuid) AS qty,
+       (SELECT COUNT(*)::int FROM public.shopify_outbox) AS outbox_rows;
+
+SET LOCAL ROLE authenticated;
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, NULL)$$, :'reason_item'),
+  '22023', NULL, 'a NULL reason is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, '')$$, :'reason_item'),
+  '22023', NULL, 'an empty reason is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'reversal')$$, :'reason_item'),
+  '22023', NULL, 'reason reversal is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'resend')$$, :'reason_item'),
+  '22023', NULL, 'reason resend is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'sale')$$, :'reason_item'),
+  '22023', NULL, 'reason sale is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'Manual_Edit')$$, :'reason_item'),
+  '22023', NULL, 'a differently-cased reason is refused with 22023');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'any free text at all')$$, :'reason_item'),
+  '22023', 'Invalid adjustment reason: must be one of manual_edit, bulk_edit, scan_inventory, refund_restock',
+  'arbitrary text is refused with 22023 and the message names the allowed reasons');
+SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, 1, 'sale')$$, :'unsynced'),
+  '22023', NULL, 'a bad reason is refused before the item is even looked at');
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'reason_item'::uuid), (SELECT qty FROM shoptest_reason_mid),
+  'refused reasons left the quantity unchanged');
+SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), (SELECT outbox_rows FROM shoptest_reason_mid),
+  'refused reasons queued nothing');
+SELECT is(current_setting('ravenpos.quantity_reason', true), '', 'refused reasons left the reason setting clear');
+SELECT is(has_function_privilege('anon', 'public.adjust_synced_item_quantity(uuid,integer,text)', 'EXECUTE'), FALSE,
+  'anon still cannot execute the adjust RPC after the reason check');
+SELECT is(has_function_privilege('authenticated', 'public.adjust_synced_item_quantity(uuid,integer,text)', 'EXECUTE'), TRUE,
+  'authenticated can still execute the adjust RPC after the reason check');
 
 SELECT * FROM finish();
 ROLLBACK;
