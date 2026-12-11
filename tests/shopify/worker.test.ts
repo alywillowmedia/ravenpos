@@ -67,7 +67,6 @@ function setup(opts: {
         adjustAvailable: vi.fn(async () => {}),
         listWebhookSubscriptions: vi.fn(),
         createInventoryWebhook: vi.fn(),
-        deleteWebhook: vi.fn(),
         ...opts.shopify,
     } as ShopifyClient;
     const deps: WorkerDeps = {

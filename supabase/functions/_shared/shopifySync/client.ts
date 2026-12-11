@@ -33,7 +33,6 @@ export interface ShopifyClient {
     adjustAvailable(a: { inventoryItemId: string; locationId: string; delta: number; idempotencyKey: string }): Promise<void>;
     listWebhookSubscriptions(): Promise<{ id: string; topic: string; callbackUrl: string }[]>;
     createInventoryWebhook(callbackUrl: string): Promise<string>;
-    deleteWebhook(id: string): Promise<void>;
 }
 
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -106,13 +105,6 @@ const DOCUMENTS: Readonly<Record<AllowedOperation, string>> = {
     WebhookCreate: `mutation WebhookCreate($uri: URL!) {
   webhookSubscriptionCreate(topic: INVENTORY_LEVELS_UPDATE, webhookSubscription: { uri: $uri, format: JSON }) {
     webhookSubscription { id }
-    userErrors { field message }
-  }
-}`,
-
-    WebhookDelete: `mutation WebhookDelete($id: ID!) {
-  webhookSubscriptionDelete(id: $id) {
-    deletedWebhookSubscriptionId
     userErrors { field message }
   }
 }`,
@@ -429,11 +421,6 @@ export function createShopifyClient(deps: ShopifyClientDeps): ShopifyClient {
             const id = payload.webhookSubscription?.id;
             if (!id) throw new ShopifyUnknownOutcomeError('Shopify did not return a webhook id');
             return fromGid(id);
-        },
-
-        async deleteWebhook(id) {
-            const data = await run('WebhookDelete', { id: toGid('WebhookSubscription', id) });
-            throwOnUserErrors(requirePayload(data, 'webhookSubscriptionDelete').userErrors);
         },
     };
 }

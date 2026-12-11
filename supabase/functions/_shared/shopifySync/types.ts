@@ -30,7 +30,6 @@ export const ALLOWED_OPERATIONS = [
     'WebhookSubscriptions',
     'InventoryAdjust',
     'WebhookCreate',
-    'WebhookDelete',
 ] as const;
 
 export type ShopifyVariantRow = {

@@ -340,10 +340,8 @@ describe('webhooks', () => {
         await expect(h.client.createInventoryWebhook('https://cb')).rejects.toBeInstanceOf(ShopifyDefinitiveError);
     });
 
-    it('deletes a webhook by gid', async () => {
-        const h = harness([json({ data: { webhookSubscriptionDelete: { deletedWebhookSubscriptionId: 'gid://shopify/WebhookSubscription/5', userErrors: [] } } })]);
-        await expect(h.client.deleteWebhook('5')).resolves.toBeUndefined();
-        expect(String(h.gqlCalls()[0].init.body)).toContain('gid://shopify/WebhookSubscription/5');
+    it('has no way to delete a webhook subscription', () => {
+        expect('deleteWebhook' in harness([]).client).toBe(false);
     });
 });
 
@@ -364,9 +362,9 @@ describe('operation allow-list', () => {
         }
     });
 
-    it('the only mutation documents are InventoryAdjust, WebhookCreate, WebhookDelete', () => {
+    it('the only mutation documents are InventoryAdjust and WebhookCreate', () => {
         const mutations = __operationNamesForTest().filter((o) => o.kind === 'mutation').map((o) => o.key).sort();
-        expect(mutations).toEqual(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
+        expect(mutations).toEqual(['InventoryAdjust', 'WebhookCreate']);
     });
 
     it('sends the document that belongs to the operation key', async () => {
@@ -435,9 +433,10 @@ describe('missing mutation payloads and partial errors', () => {
         await expect(h.client.createInventoryWebhook('https://cb')).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
     });
 
-    it('WebhookDelete with a null payload is unknown outcome', async () => {
-        const h = harness([json({ data: { webhookSubscriptionDelete: null } })]);
-        await expect(h.client.deleteWebhook('5')).rejects.toBeInstanceOf(ShopifyUnknownOutcomeError);
+    it('WebhookDelete is not an allowed operation', async () => {
+        const h = harness([]);
+        await expect(__runForTest(h.deps, 'WebhookDelete', { id: '5' })).rejects.toThrow('Shopify operation not allowed');
+        expect(h.calls).toHaveLength(0);
     });
 
     it('InventoryAdjust with top-level errors AND a non-null payload is unknown outcome', async () => {

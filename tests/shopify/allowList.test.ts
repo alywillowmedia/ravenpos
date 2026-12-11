@@ -68,8 +68,8 @@ describe('Shopify allow-list (static scan of supabase/functions)', () => {
         expect(filesContaining('__runForTest').filter((f) => f !== CLIENT_REL)).toEqual([]);
     });
 
-    it('GraphQL mutation names are a subset of InventoryAdjust, WebhookCreate, WebhookDelete (no anonymous mutations)', () => {
-        const allowed = new Set(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
+    it('GraphQL mutation names are a subset of InventoryAdjust, WebhookCreate (no anonymous mutations)', () => {
+        const allowed = new Set(['InventoryAdjust', 'WebhookCreate']);
         const violations: string[] = [];
         for (const f of files) {
             for (const m of f.text.matchAll(/\bmutation\b\s*(\w*)/g)) {
@@ -80,9 +80,14 @@ describe('Shopify allow-list (static scan of supabase/functions)', () => {
         expect(violations).toEqual([]);
     });
 
-    it('the client defines all three allowed mutations', () => {
+    it('the client defines exactly the two allowed mutations', () => {
         const client = files.find((f) => f.rel === CLIENT_REL)!;
         const names = [...client.text.matchAll(/\bmutation\b\s*(\w*)/g)].map((m) => m[1]).sort();
-        expect(names).toEqual(['InventoryAdjust', 'WebhookCreate', 'WebhookDelete']);
+        expect(names).toEqual(['InventoryAdjust', 'WebhookCreate']);
+    });
+
+    it('nothing can delete a webhook subscription (no code path ever did)', () => {
+        expect(filesContaining('webhookSubscriptionDelete')).toEqual([]);
+        expect(filesContaining('WebhookDelete')).toEqual([]);
     });
 });

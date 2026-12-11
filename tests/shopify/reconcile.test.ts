@@ -116,7 +116,6 @@ function setup(opts: {
             return [{ id: 'w1', topic: 'INVENTORY_LEVELS_UPDATE', callbackUrl: CALLBACK }];
         }),
         createInventoryWebhook: vi.fn(async () => 'w-new'),
-        deleteWebhook: vi.fn(),
         ...opts.shopify,
     } as unknown as ShopifyClient;
     const emails: string[] = [];

@@ -90,7 +90,6 @@ function world(opts: {
         getInventoryLevel: vi.fn(),
         adjustAvailable: vi.fn(),
         listLocations: vi.fn(),
-        deleteWebhook: vi.fn(),
     } as unknown as ShopifyClient;
     const sendEmail = vi.fn(async (subject: string, text: string) => {
         emails.push({ subject, text });

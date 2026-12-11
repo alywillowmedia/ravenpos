@@ -153,7 +153,6 @@ function setup(o: Setup = {}) {
             if (o.createWebhookFails) throw new Error('shopify down');
             return 'w-new';
         }),
-        deleteWebhook: vi.fn(),
         ...o.shopify,
     } as unknown as ShopifyClient;
     const createShopify = vi.fn((storeName: string) => {
