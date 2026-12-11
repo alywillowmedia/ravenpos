@@ -17,7 +17,7 @@ import { Card, CardContent } from '../../components/ui/Card';
 import { InventoryDiscountsTab } from '../../components/inventory/InventoryDiscountsTab';
 import { getAppliedCompareAtPrice } from '../../lib/itemPricing';
 import type { Item, ItemInput } from '../../types';
-import type { QuantityAdjustment } from '../../lib/syncedQuantity';
+import { isSyncedDeleteRefusal, type QuantityAdjustment } from '../../lib/syncedQuantity';
 import { useToast } from '../../contexts/ToastContext';
 
 export function VendorInventory() {
@@ -68,8 +68,11 @@ export function VendorInventory() {
 
     const handleDeleteItem = async () => {
         if (!deletingItem) return;
-        await deleteItem(deletingItem.id);
+        const result = await deleteItem(deletingItem.id);
         setDeletingItem(null);
+        if (result.error && isSyncedDeleteRefusal(result.error)) {
+            toast.error('Product not deleted', result.error);
+        }
     };
 
     const handleBatchSubmit = async (batchItems: Partial<Item>[]) => {

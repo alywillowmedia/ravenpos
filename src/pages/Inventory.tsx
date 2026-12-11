@@ -23,7 +23,7 @@ import { useToast } from '../contexts/ToastContext';
 import { formatCurrency } from '../lib/utils';
 import { getAppliedCompareAtPrice } from '../lib/itemPricing';
 import type { Item, ItemInput } from '../types';
-import { remainingStagedChanges, type QUANTITY_ADJUST_FIELD, type QuantityAdjustment } from '../lib/syncedQuantity';
+import { isSyncedDeleteRefusal, remainingStagedChanges, type QUANTITY_ADJUST_FIELD, type QuantityAdjustment } from '../lib/syncedQuantity';
 
 function formatAddedDate(value: string): string {
     const date = new Date(value);
@@ -172,6 +172,8 @@ export function Inventory() {
         setDeleteTarget(null);
         if (!result.error) {
             setSummaryRefreshKey((key) => key + 1);
+        } else if (isSyncedDeleteRefusal(result.error)) {
+            toast.error('Product not deleted', result.error);
         }
     };
 

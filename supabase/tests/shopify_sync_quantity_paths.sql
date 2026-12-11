@@ -171,13 +171,20 @@ SELECT throws_ok(format($$SELECT public.adjust_synced_item_quantity(%L, -1, 'man
   'P0001', 'Item is not synced with Shopify', 'NULL sync_enabled is rejected by the RPC');
 RESET ROLE;
 
--- Deleting a synced item keeps the pending row, detached.
+-- Deleting a synced item with a waiting change is refused (20261210132000); once nothing is waiting the delete
+-- goes through and the queue row survives, detached.
 INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta) VALUES (:'synced_b', 'inv-B', -1);
+SET LOCAL ROLE service_role;
+SELECT throws_ok(format($$DELETE FROM public.items WHERE id = %L$$, :'synced_b'), 'P0001',
+  'This item has changes that have not reached Shopify yet. Resolve them on the Shopify setup page before deleting.',
+  'service role cannot delete a synced item while a change is waiting');
+RESET ROLE;
+UPDATE public.shopify_outbox SET status = 'sent' WHERE shopify_inventory_item_id = 'inv-B';
 SET LOCAL ROLE service_role;
 SELECT lives_ok(format($$DELETE FROM public.items WHERE id = %L$$, :'synced_b'), 'service role can delete a synced item');
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox WHERE shopify_inventory_item_id = 'inv-B' AND item_id IS NULL), 1,
-  'pending outbox row survives with item_id NULL');
+  'the outbox row survives with item_id NULL');
 
 -- ---------------------------------------------------------------------------
 -- Task 10b: a legacy-flagged item of another vendor behaves like an unsynced item.

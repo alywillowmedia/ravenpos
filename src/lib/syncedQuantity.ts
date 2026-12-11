@@ -61,6 +61,15 @@ export function belowZeroWarning(item: SyncedQuantityItem, requested: number): s
 export const SYNC_STATE_CHANGED_MESSAGE =
     'This item\'s Shopify sync status changed since this screen loaded. Reload the page and try again.';
 
+/**
+ * True when a delete was refused because the synced item still has changes that have not reached Shopify
+ * (the database's items_shopify_delete_guard). Only this refusal is shown on the delete screens, so every
+ * other delete behaves exactly as before.
+ */
+export function isSyncedDeleteRefusal(message: string | null | undefined): boolean {
+    return typeof message === 'string' && message.includes('changes that have not reached Shopify yet');
+}
+
 /** Shown when other fields saved but the count adjustment did not. */
 export function countNotChangedMessage(reason: string): string {
     return `Other changes were saved, but the count was not changed. ${reason}`;
