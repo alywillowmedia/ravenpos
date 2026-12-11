@@ -167,10 +167,80 @@ describe('runReconcile corrections', () => {
         })));
     });
 
-    it('sends the variants as levels to the candidates RPC', async () => {
-        const t = setup({ cands: [], variants: [variant(1), variant(2, { available: null }), variant(3, { tracked: false })] });
+    it('sends every variant with a count as a level to the candidates RPC, tracked in Shopify or not', async () => {
+        const t = setup({ cands: [], variants: [variant(1), variant(2, { available: null }), variant(3, { tracked: false, available: -4 })] });
         await run(t, 'scheduled');
-        expect(t.callsTo('shopify_reconcile_candidates')[0].args).toEqual({ p_levels: [{ inventory_item_id: 'inv-1', available: 5 }] });
+        expect(t.callsTo('shopify_reconcile_candidates')[0].args).toEqual({
+            p_levels: [
+                { inventory_item_id: 'inv-1', available: 5 },
+                { inventory_item_id: 'inv-3', available: -4 },
+            ],
+        });
+    });
+
+    describe('tracked flags', () => {
+        const variants = [variant(1), variant(2, { tracked: false }), variant(3, { tracked: false, available: null })];
+        const flags = [
+            { inventory_item_id: 'inv-1', tracked: true },
+            { inventory_item_id: 'inv-2', tracked: false },
+            { inventory_item_id: 'inv-3', tracked: false },
+        ];
+
+        it('a scheduled run records whether Shopify tracks each variant, after the read is judged sound and before any count is applied', async () => {
+            const t = setup({ cands: [cand(1)], variants });
+            await run(t, 'scheduled');
+            expect(t.callsTo('shopify_set_tracked_flags').map((c) => c.args)).toEqual([{ p_flags: flags }]);
+            const order = t.events.filter((e) => ['shopify:listVariants', 'rpc:shopify_set_tracked_flags', 'rpc:shopify_reconcile_candidates', 'rpc:apply_shopify_inventory_level'].includes(e));
+            expect(order).toEqual(['shopify:listVariants', 'rpc:shopify_reconcile_candidates', 'rpc:shopify_set_tracked_flags', 'rpc:apply_shopify_inventory_level']);
+        });
+
+        it('a confirmed run records them too', async () => {
+            const t = setup({ cands: [cand(1)], variants });
+            await runReconcile(t.deps, 'confirmed', { previewHash: await t.matchingHash() });
+            expect(t.callsTo('shopify_set_tracked_flags').map((c) => c.args)).toEqual([{ p_flags: flags }]);
+        });
+
+        it('a preview records nothing', async () => {
+            const t = setup({ cands: [cand(1)], variants });
+            await run(t, 'preview');
+            expect(t.callsTo('shopify_set_tracked_flags')).toEqual([]);
+        });
+
+        it('a confirmation that no longer matches its preview records nothing', async () => {
+            const t = setup({ cands: [cand(1)], variants, cfg: { ...baseConfig, syncPaused: true } });
+            await expect(runReconcile(t.deps, 'confirmed', { previewHash: await hashCorrections([]) })).rejects.toBeInstanceOf(PreviewOutOfDateError);
+            expect(t.callsTo('shopify_set_tracked_flags')).toEqual([]);
+        });
+
+        it('a read where every linked item is missing (wrong location) records nothing', async () => {
+            const gone = (n: number) => cand(n, { missing_in_shopify: true, shopify_available: null, expected: null });
+            const t = setup({ cands: [gone(1), gone(2)], variants, linked: 2 });
+            const res = await run(t, 'scheduled');
+            expect(res.stopped).toBe('all_missing');
+            expect(t.callsTo('shopify_set_tracked_flags')).toEqual([]);
+        });
+
+        it('an empty Shopify read records nothing', async () => {
+            const t = setup({ cands: [], variants: [] });
+            await run(t, 'scheduled');
+            expect(t.callsTo('shopify_set_tracked_flags')).toEqual([]);
+        });
+
+        it('a failure to record them is alerted and counted, and the corrections still run', async () => {
+            const t = setup({
+                cands: [cand(1)],
+                variants,
+                rpc: (fn) => {
+                    if (fn === 'shopify_set_tracked_flags') throw new Error('flags failed');
+                    return undefined;
+                },
+            });
+            const res = await run(t, 'scheduled');
+            expect(res.applied).toBe(1);
+            expect(res.errors).toBe(1);
+            const alert = t.inserts.find((i) => i.table === 'shopify_sync_alerts' && i.row.kind === 'reconcile_failed');
+            expect(alert?.row.detail).toMatchObject({ source: 'tracked_flags', error: 'flags failed' });
+        });
     });
 
     it('skips a busy row in scheduled mode', async () => {
@@ -468,8 +538,7 @@ describe('breaker notification', () => {
 
 describe('webhook_recreated is a discrete event', () => {
     it('two re-creations within the hour record two rows but email once', async () => {
-        let t: ReturnType<typeof setup>;
-        t = setup({
+        const t: ReturnType<typeof setup> = setup({
             shopify: { listWebhookSubscriptions: vi.fn(async () => []) },
             rpc: (fn) => (fn === 'shopify_recent_alert_exists' ? t.inserts.some((i) => i.row.emailed === true) : undefined),
         });

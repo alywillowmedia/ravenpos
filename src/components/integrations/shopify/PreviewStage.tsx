@@ -2,7 +2,7 @@ import type { ReactNode } from 'react';
 import { Button } from '../../ui/Button';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { buildLinkPreviewParams, type AdminActionResult } from '../../../lib/shopifySyncAdmin';
-import { linkPreviewCsv, linkPreviewCounts } from '../../../lib/shopifySyncView';
+import { linkPreviewCsv, linkPreviewCounts, matchedBySku, matchedHelp } from '../../../lib/shopifySyncView';
 import { ActionError } from './shared';
 import { useSectionAction } from './sectionHelpers';
 
@@ -56,7 +56,7 @@ export function PreviewStage({ sync, preview, onPreview }: { sync: ShopifySync; 
 
     return (
         <div>
-            <p className="text-sm text-[var(--color-muted)]">Compares your RavenPOS items with the products in Shopify by SKU and barcode. Nothing is changed.</p>
+            <p className="text-sm text-[var(--color-muted)]">Compares each RavenPOS SKU with the Shopify barcode, or with the Shopify SKU where the barcode is blank. Nothing is changed.</p>
             <div className="mt-3 flex flex-wrap gap-2">
                 <Button variant="secondary" onClick={() => void load()} disabled={act.anyBusy} isLoading={act.pending === 'link_preview'}>
                     {preview ? 'Run the preview again' : 'Run the preview'}
@@ -69,10 +69,16 @@ export function PreviewStage({ sync, preview, onPreview }: { sync: ShopifySync; 
             </div>
             {p && counts && (
                 <div className="mt-4 space-y-2">
-                    <Group title="Matched" count={counts.matched} help="Will be linked">
+                    <Group
+                        title="Matched"
+                        count={counts.matched}
+                        help={matchedHelp(counts)}
+                    >
                         {p.matched.slice(0, SHOWN).map((m) => (
                             <li key={m.item.id}>
-                                {m.item.name} ({m.item.sku}): RavenPOS {m.item.quantity}, Shopify {m.variant.available ?? 'not tracked'}
+                                {m.item.name} ({m.item.sku}): RavenPOS {m.item.quantity}, Shopify {m.variant.available ?? 'no count'}
+                                {m.variant.tracked ? '' : ' (not tracked in Shopify)'}
+                                {matchedBySku(m.variant) ? ` (matched by Shopify SKU: ${m.variant.title})` : ''}
                             </li>
                         ))}
                     </Group>
@@ -90,14 +96,14 @@ export function PreviewStage({ sync, preview, onPreview }: { sync: ShopifySync; 
                             </li>
                         ))}
                     </Group>
-                    <Group title="Duplicate barcodes" count={counts.duplicateBarcodes} help="Several Shopify products share a barcode, so they are skipped">
+                    <Group title="Duplicate barcodes" count={counts.duplicateBarcodes} help="Several Shopify products share a barcode or SKU, so they are skipped">
                         {p.duplicateBarcodes.slice(0, SHOWN).map((d) => (
                             <li key={d.barcode}>
                                 {d.barcode}: {d.variants.length} products
                             </li>
                         ))}
                     </Group>
-                    <Group title="Not tracked in Shopify" count={counts.untracked} help="Shopify does not track inventory, so they are skipped">
+                    <Group title="No count in Shopify" count={counts.untracked} help="Shopify holds no count for them at the chosen location, so they are skipped">
                         {p.untracked.slice(0, SHOWN).map((u) => (
                             <li key={u.item.id}>
                                 {u.item.name} ({u.item.sku})

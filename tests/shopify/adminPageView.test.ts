@@ -26,8 +26,11 @@ import {
     listCapNotice,
     strandedCauseText,
     latestSetupSnapshot,
+    linkPreviewCounts,
     linkPreviewCsv,
     logDirectionText,
+    matchedBySku,
+    matchedHelp,
     needsShopifyCheck,
     nextStage,
     parseStatus,
@@ -279,16 +282,57 @@ describe('spreadsheet download', () => {
         const variant = { productId: '1', variantId: '2', inventoryItemId: '3', barcode: '+9', sku: 's', title: 't', tracked: true, available: 4, levelUpdatedAt: null };
         const preview: LinkPreviewData = { matched: [{ item, variant }], ravenOnly: [item], shopifyOnly: [variant], duplicateBarcodes: [], untracked: [] };
         const lines = linkPreviewCsv(preview).split('\n');
-        expect(lines[0]).toBe('group,sku,barcode,name,ravenpos_count,shopify_count');
+        expect(lines[0]).toBe('group,sku,barcode,name,ravenpos_count,shopify_count,shopify_name,matched_by');
         expect(lines).toHaveLength(4);
-        expect(lines[1]).toBe(`Matched,'=cmd|x,'+9,"'@evil ""name""",3,4`);
+        expect(lines[1]).toBe(`Matched,'=cmd|x,'+9,"'@evil ""name""",3,4,t,barcode`);
         expect(lines.slice(1).every((l) => !/(^|,)[=+@-]/.test(l.replace(/'[=+@-]/g, '')))).toBe(true);
+    });
+
+    it('marks matches Shopify does not track, counts them, and names the no-count group for what it is', () => {
+        const item = (n: number) => ({ id: id(n), sku: `S${n}`, name: `Item ${n}`, quantity: 100 });
+        const variant = (n: number, tracked: boolean, available: number | null) => ({
+            productId: 'p', variantId: `v${n}`, inventoryItemId: `i${n}`, barcode: `S${n}`, sku: null, title: 't', tracked, available, levelUpdatedAt: null,
+        });
+        const preview: LinkPreviewData = {
+            matched: [
+                { item: item(1), variant: variant(1, true, 4) },
+                { item: item(2), variant: variant(2, false, -86) },
+                { item: item(3), variant: variant(3, false, 0) },
+            ],
+            ravenOnly: [],
+            shopifyOnly: [],
+            duplicateBarcodes: [],
+            untracked: [{ item: item(4), variant: variant(4, false, null) }],
+        };
+        expect(linkPreviewCounts(preview)).toEqual({ matched: 3, matchedNotTracked: 2, matchedBySku: 0, ravenOnly: 0, shopifyOnly: 0, duplicateBarcodes: 0, untracked: 1 });
+        expect(linkPreviewCsv(preview).split('\n').slice(1)).toEqual([
+            'Matched,S1,S1,Item 1,100,4,t,barcode',
+            "Matched (not tracked in Shopify),S2,S2,Item 2,100,'-86,t,barcode",
+            'Matched (not tracked in Shopify),S3,S3,Item 3,100,0,t,barcode',
+            'No count in Shopify,S4,S4,Item 4,100,,t,',
+        ]);
+    });
+
+    it('says which matches were made through the Shopify SKU and shows the Shopify name beside the RavenPOS one', () => {
+        const item = { id: id(1), sku: '809581213010', name: 'Prabhuji Devi', quantity: 100 };
+        const bySku = { productId: 'p', variantId: 'v1', inventoryItemId: 'i1', barcode: '  ', sku: '809581213010', title: 'Devi incense', tracked: true, available: 6, levelUpdatedAt: null };
+        const preview: LinkPreviewData = { matched: [{ item, variant: bySku }], ravenOnly: [item], shopifyOnly: [bySku], duplicateBarcodes: [], untracked: [] };
+        expect(matchedBySku(bySku)).toBe(true);
+        expect(matchedBySku({ ...bySku, barcode: 'X' })).toBe(false);
+        expect(linkPreviewCounts(preview).matchedBySku).toBe(1);
+        expect(matchedHelp({ matchedNotTracked: 0, matchedBySku: 0 })).toBe("Will be linked and take Shopify's count");
+        expect(matchedHelp({ matchedNotTracked: 2, matchedBySku: 1 })).toMatch(/^Will be linked and take Shopify's count\. 2 not tracked in Shopify: .*\. 1 matched by Shopify SKU because the barcode is blank/);
+        expect(linkPreviewCsv(preview).split('\n').slice(1)).toEqual([
+            'Matched,809581213010,  ,Prabhuji Devi,100,6,Devi incense,Shopify SKU',
+            'Only in RavenPOS,809581213010,,Prabhuji Devi,100,,,',
+            'Only in Shopify,809581213010,  ,Devi incense,,6,Devi incense,',
+        ]);
     });
 });
 
 describe('labels and queue buttons', () => {
     it('explains every enable skip reason in words', () => {
-        for (const r of ['wrong_vendor', 'not_linked', 'untracked', 'already_enabled', 'missing_in_shopify', 'not_attempted']) {
+        for (const r of ['wrong_vendor', 'not_linked', 'untracked', 'no_count', 'already_enabled', 'missing_in_shopify', 'not_attempted']) {
             expect(skipReasonText(r)).not.toBe(r);
             expect(skipReasonText(r)).not.toMatch(/_/);
         }

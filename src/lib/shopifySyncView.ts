@@ -194,7 +194,9 @@ export function nextStage(stages: Stage[]): Stage | null {
 const SKIP_WORDS: Record<string, string> = {
     wrong_vendor: 'Not one of the synced vendor’s items',
     not_linked: 'Not linked to a Shopify product',
+    // Sent by the first deployed sync function, which skipped products Shopify does not track.
     untracked: 'Shopify is not tracking inventory for this product',
+    no_count: 'Shopify holds no count for this product at the chosen location',
     already_enabled: 'Sync was already on',
     missing_in_shopify: 'Not found in Shopify at the chosen location',
     not_attempted: 'Not tried yet: the call ran out of time',
@@ -401,11 +403,21 @@ export function csvCell(value: string | number | null | undefined): string {
     return QUOTE + defused.split(QUOTE).join(QUOTE + QUOTE) + QUOTE;
 }
 
-export const LINK_PREVIEW_CSV_HEADER = ['group', 'sku', 'barcode', 'name', 'ravenpos_count', 'shopify_count'] as const;
+export const LINK_PREVIEW_CSV_HEADER = ['group', 'sku', 'barcode', 'name', 'ravenpos_count', 'shopify_count', 'shopify_name', 'matched_by'] as const;
+
+/** True when a matched variant was found through its Shopify SKU (its barcode is blank), which deserves a second look. */
+export function matchedBySku(v: { barcode: string | null }): boolean {
+    return (v.barcode ?? '').trim() === '';
+}
 
 export function linkPreviewCsv(p: LinkPreviewData): string {
     const lines: string[] = [LINK_PREVIEW_CSV_HEADER.join(',')];
-    const add = (group: string, item: { sku: string; name: string; quantity: number } | null, v: { sku: string | null; barcode: string | null; title: string; available: number | null } | null) => {
+    const add = (
+        group: string,
+        item: { sku: string; name: string; quantity: number } | null,
+        v: { sku: string | null; barcode: string | null; title: string; available: number | null } | null,
+        matchedBy = '',
+    ) => {
         lines.push(
             [
                 csvCell(group),
@@ -414,20 +426,41 @@ export function linkPreviewCsv(p: LinkPreviewData): string {
                 csvCell(item ? item.name : (v?.title ?? '')),
                 csvCell(item ? item.quantity : ''),
                 csvCell(v && v.available !== null ? v.available : ''),
+                csvCell(v?.title ?? ''),
+                csvCell(matchedBy),
             ].join(','),
         );
     };
-    for (const m of p.matched) add('Matched', m.item, m.variant);
+    // A match Shopify does not track still links and takes Shopify's stored count; it is marked so it can be reviewed.
+    for (const m of p.matched) {
+        add(m.variant.tracked ? 'Matched' : 'Matched (not tracked in Shopify)', m.item, m.variant, matchedBySku(m.variant) ? 'Shopify SKU' : 'barcode');
+    }
     for (const i of p.ravenOnly) add('Only in RavenPOS', i, null);
     for (const v of p.shopifyOnly) add('Only in Shopify', null, v);
     for (const d of p.duplicateBarcodes) for (const v of d.variants) add('Duplicate barcode', d.item, v);
-    for (const u of p.untracked) add('Not tracked in Shopify', u.item, u.variant);
+    for (const u of p.untracked) add('No count in Shopify', u.item, u.variant);
     return lines.join('\n');
+}
+
+/** The line under the Matched heading: what will happen, and which matches deserve a second look. */
+export function matchedHelp(c: { matchedNotTracked: number; matchedBySku: number }): string {
+    const parts = ["Will be linked and take Shopify's count"];
+    if (c.matchedNotTracked > 0) {
+        parts.push(`${c.matchedNotTracked} not tracked in Shopify: they take the count Shopify has stored and stay on the public pages even at zero or below`);
+    }
+    if (c.matchedBySku > 0) {
+        parts.push(`${c.matchedBySku} matched by Shopify SKU because the barcode is blank: check the Shopify name shown beside each`);
+    }
+    return parts.join('. ');
 }
 
 export function linkPreviewCounts(p: LinkPreviewData) {
     return {
         matched: p.matched.length,
+        /** Of the matched: products Shopify sells without counting. They link like the rest. */
+        matchedNotTracked: p.matched.filter((m) => !m.variant.tracked).length,
+        /** Of the matched: found through the Shopify SKU because the barcode is blank. */
+        matchedBySku: p.matched.filter((m) => matchedBySku(m.variant)).length,
         ravenOnly: p.ravenOnly.length,
         shopifyOnly: p.shopifyOnly.length,
         duplicateBarcodes: p.duplicateBarcodes.length,

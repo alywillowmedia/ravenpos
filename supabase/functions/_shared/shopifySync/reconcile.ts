@@ -234,7 +234,8 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
     const updatedAtByInventoryItem = new Map<string, string | null>();
     for (const v of variants) {
         updatedAtByInventoryItem.set(v.inventoryItemId, v.levelUpdatedAt);
-        if (v.tracked && v.available != null) levels.push({ inventory_item_id: v.inventoryItemId, available: v.available });
+        // Tracked in Shopify or not: Shopify stores a count either way, and it is the source of truth for both.
+        if (v.available != null) levels.push({ inventory_item_id: v.inventoryItemId, available: v.available });
     }
 
     // (5) Candidates.
@@ -302,6 +303,22 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
                 REPEATING,
             );
             return { ...result, stopped: 'all_missing' };
+        }
+    }
+
+    // (5b) Remember whether Shopify tracks each item (the public pages keep untracked items visible at zero or below).
+    // Only here: the read has been judged sound (not a preview, not an out-of-date confirmation, not the wrong
+    // location). Before any correction, so an item is never left hidden by a count that arrives first.
+    // A failure is alerted and never blocks corrections.
+    if (variants.length > 0) {
+        try {
+            await deps.db.rpc('shopify_set_tracked_flags', {
+                p_flags: variants.map((v) => ({ inventory_item_id: v.inventoryItemId, tracked: v.tracked })),
+            });
+        } catch (e) {
+            result.errors++;
+            logError('could not record which items Shopify tracks', e);
+            await alert('reconcile_failed', { source: 'tracked_flags', error: errorMessage(e).slice(0, MAX_ERROR_CHARS) }, REPEATING);
         }
     }
 

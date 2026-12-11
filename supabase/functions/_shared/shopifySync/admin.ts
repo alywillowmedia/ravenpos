@@ -6,7 +6,7 @@ import { emailAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
 import { ensureInventoryWebhook, PreviewOutOfDateError, runReconcile, type ReconcileDeps } from './reconcile.ts';
-import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, normalizeStoreName, type SyncConfig, type SyncDb } from './types.ts';
+import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, normalizeStoreName, type ShopifyVariantRow, type SyncConfig, type SyncDb } from './types.ts';
 
 /** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
 export class AdminActionError extends Error {
@@ -482,6 +482,11 @@ async function link(deps: AdminDeps, req: { batchId: string; previewHash: string
 
 type Skip = { itemId: string; reason: string };
 
+/** Shopify holds a count for the item at the location, with the timestamp the database orders updates by. */
+function canEnable(v: ShopifyVariantRow): v is ShopifyVariantRow & { available: number; levelUpdatedAt: string } {
+    return v.available != null && v.levelUpdatedAt != null;
+}
+
 async function enableItems(deps: AdminDeps, itemIds: string[]) {
     // The 100 second budget covers everything: the webhook check, the location read, the snapshot and the enables.
     const started = deps.now();
@@ -524,12 +529,21 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
         const byInventoryItem = new Map(variants.map((v) => [v.inventoryItemId, v]));
         let outOfTime = deps.now() - started >= ENABLE_BUDGET_MS;
 
-        // Recovery point taken now with the levels just read, so a restore never goes back to a stale link-time snapshot.
-        // If it cannot be taken, nothing is enabled (the error propagates).
         if (!outOfTime) {
+            // Whether Shopify tracks each item, recorded before any count is taken over: an item Shopify sells without
+            // counting stays on the public pages even when its count is zero or below. If this fails, nothing is enabled
+            // and no recovery point is left behind. The flag does nothing on an item that is not synced.
+            const flags = ready.flatMap((row) => {
+                const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
+                return v && canEnable(v) ? [{ inventory_item_id: v.inventoryItemId, tracked: v.tracked }] : [];
+            });
+            if (flags.length > 0) await deps.db.rpc('shopify_set_tracked_flags', { p_flags: flags });
+
+            // Recovery point taken now with the levels just read, so a restore never goes back to a stale link-time snapshot.
+            // If it cannot be taken, nothing is enabled (the error propagates).
             const levels = ready.flatMap((row) => {
                 const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
-                return v && v.tracked && v.available !== null ? [{ item_id: row.id, available: v.available }] : [];
+                return v && v.available != null ? [{ item_id: row.id, available: v.available }] : [];
             });
             // The point is created already labelled: one step, so it can never be listed as a setup point.
             const batch = await deps.db.rpc<string | null>('snapshot_shopify_sync', { p_levels: levels, p_note: 'pre-enable' });
@@ -547,8 +561,9 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
                 skipped.push({ itemId: row.id, reason: 'missing_in_shopify' });
                 continue;
             }
-            if (!v.tracked || v.available === null || v.levelUpdatedAt === null) {
-                skipped.push({ itemId: row.id, reason: 'untracked' });
+            // Tracked in Shopify or not, an item with a count is enabled; without a count (or its timestamp) it cannot be.
+            if (!canEnable(v)) {
+                skipped.push({ itemId: row.id, reason: 'no_count' });
                 continue;
             }
             try {

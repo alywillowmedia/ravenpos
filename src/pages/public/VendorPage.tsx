@@ -5,6 +5,7 @@ import { ProductCard } from '../../components/storefront/ProductCard';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import type { Item } from '../../types';
 import { isUuid, slugifyStorefrontName } from '../../lib/storefront';
+import { PUBLIC_IN_STOCK_FILTER } from '../../lib/publicStock';
 
 interface Vendor {
     id: string;
@@ -160,7 +161,7 @@ export function VendorPage() {
                             `)
                             .eq('consignor_id', vendorId)
                             .eq('is_listed', true)
-                            .gt('quantity', 0)
+                            .or(PUBLIC_IN_STOCK_FILTER)
                             .range(offset, offset + VENDOR_PAGE_FETCH_BATCH_SIZE - 1);
 
                         if (featuredOnly) {

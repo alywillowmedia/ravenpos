@@ -80,6 +80,8 @@ export interface Item {
     // Read-only: written by the sync, never by the app
     shopify_available: number | null;
     shopify_level_updated_at: string | null;
+    /** Shopify's "Track quantity" switch for the linked product, as the sync last read it. Null or absent when not linked. */
+    shopify_tracked?: boolean | null;
     last_sync_source: string | null;
     last_synced_at: string | null;
     is_custom_sale_item?: boolean;
@@ -393,6 +395,7 @@ export type ItemInput = Omit<
     | 'shopify_inventory_item_id'
     | 'shopify_available'
     | 'shopify_level_updated_at'
+    | 'shopify_tracked'
 >;
 
 // Cart types for POS

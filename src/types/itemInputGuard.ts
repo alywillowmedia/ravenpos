@@ -14,3 +14,5 @@ export const noInventoryItemId: Partial<ItemInput> = { shopify_inventory_item_id
 export const noAvailable: Partial<ItemInput> = { shopify_available: 1 };
 // @ts-expect-error shopify_level_updated_at is written only by the sync
 export const noLevelUpdatedAt: Partial<ItemInput> = { shopify_level_updated_at: 'x' };
+// @ts-expect-error shopify_tracked is written only by the sync
+export const noTracked: Partial<ItemInput> = { shopify_tracked: false };

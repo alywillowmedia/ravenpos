@@ -4,6 +4,7 @@ import { supabase } from '../../lib/supabase';
 import { ProductCard } from '../../components/storefront/ProductCard';
 import { LoadingSpinner } from '../../components/ui/LoadingSpinner';
 import type { Item } from '../../types';
+import { PUBLIC_IN_STOCK_FILTER } from '../../lib/publicStock';
 
 const CATEGORY_PAGE_FETCH_BATCH_SIZE = 1000;
 
@@ -46,7 +47,7 @@ export function CategoryPage() {
                         .eq('category', decodedCategory)
                         .eq('is_listed', true)
                         .eq('show_in_public_browse', true)
-                        .gt('quantity', 0)
+                        .or(PUBLIC_IN_STOCK_FILTER)
                         .eq('consignor.is_active', true)
                         .eq('consignor.storefront_show_items', true)
                         .not('image_url', 'is', null)

@@ -7,8 +7,13 @@ export type LinkPreview = {
     ravenOnly: RavenItem[];
     /** No RavenPOS match, including blank/placeholder barcodes. */
     shopifyOnly: ShopifyVariantRow[];
+    /** Several variants share one code. `barcode` holds that code (a barcode, or a Shopify sku for blank-barcode variants). */
     duplicateBarcodes: { barcode: string; variants: ShopifyVariantRow[]; item: RavenItem | null }[];
-    /** Matched by exactly one variant, but tracked=false or available=null. */
+    /**
+     * Matched by exactly one variant, but Shopify holds no count for it at the location (available=null), so it cannot
+     * be synced. Whether Shopify tracks the item does not matter: an untracked item with a count is an ordinary match.
+     * The field keeps its old name because the page and the function are deployed separately.
+     */
     untracked: { item: RavenItem; variant: ShopifyVariantRow }[];
 };
 
@@ -46,9 +51,26 @@ function group<T>(rows: T[], keyOf: (row: T) => string): Map<string, T[]> {
     return map;
 }
 
+/**
+ * A variant is found by its barcode. A variant whose barcode is blank is found by its Shopify sku instead.
+ * A barcode always wins: a code that any variant carries as a barcode is never matched through a sku.
+ */
 export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow[]): LinkPreview {
     const itemsBySku = group(items, (i) => normalizeCode(i.sku));
-    const variantsByBarcode = group(variants, (v) => normalizeCode(v.barcode));
+    const variantsByBarcode = group(
+        variants.filter((v) => normalizeCode(v.barcode) !== ''),
+        (v) => normalizeCode(v.barcode),
+    );
+    const blankBarcodeBySku = group(
+        variants.filter((v) => normalizeCode(v.barcode) === ''),
+        (v) => normalizeCode(v.sku),
+    );
+    // How many variants carry each sku, whatever their barcode: a sku only identifies a variant when it is the only one.
+    const skuCarriers = new Map<string, number>();
+    for (const v of variants) {
+        const sku = normalizeCode(v.sku);
+        skuCarriers.set(sku, (skuCarriers.get(sku) ?? 0) + 1);
+    }
 
     const matched: LinkPreview['matched'] = [];
     const untracked: LinkPreview['untracked'] = [];
@@ -63,13 +85,24 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
     // Items with a unique usable SKU that are consumed by a match / duplicate entry.
     const consumed = new Set<string>();
 
+    /** The one item with this code, or null when none or several have it. */
+    const itemFor = (code: string): RavenItem | null => {
+        const candidates = itemsBySku.get(code) ?? [];
+        return candidates.length === 1 ? candidates[0] : null;
+    };
+    const pair = (item: RavenItem, variant: ShopifyVariantRow) => {
+        consumed.add(item.id);
+        // No count at the location: nothing to take over and Shopify refuses changes there.
+        if (variant.available == null) untracked.push({ item, variant });
+        else matched.push({ item, variant });
+    };
+
     for (const [barcode, vs] of variantsByBarcode) {
         if (isPlaceholder(barcode)) {
             shopifyOnly.push(...vs);
             continue;
         }
-        const candidates = itemsBySku.get(barcode) ?? [];
-        const item = candidates.length === 1 ? candidates[0] : null;
+        const item = itemFor(barcode);
         if (vs.length > 1) {
             duplicateBarcodes.push({ barcode, variants: sortVariants(vs), item });
             if (item) consumed.add(item.id);
@@ -79,10 +112,24 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
             shopifyOnly.push(vs[0]);
             continue;
         }
-        consumed.add(item.id);
-        const variant = vs[0];
-        if (!variant.tracked || variant.available == null) untracked.push({ item, variant });
-        else matched.push({ item, variant });
+        pair(item, vs[0]);
+    }
+
+    for (const [sku, vs] of blankBarcodeBySku) {
+        // A code some variant carries as a barcode belongs to that variant (handled above), whatever became of it.
+        const item = isPlaceholder(sku) || variantsByBarcode.has(sku) ? null : itemFor(sku);
+        if (!item) {
+            // Includes skus shared by several variants that no item uses: not worth a duplicate entry.
+            shopifyOnly.push(...vs);
+            continue;
+        }
+        // Shared with another variant (blank barcode or not): the sku does not say which one the item is.
+        if ((skuCarriers.get(sku) ?? 0) > 1) {
+            duplicateBarcodes.push({ barcode: sku, variants: sortVariants(vs), item });
+            consumed.add(item.id);
+            continue;
+        }
+        pair(item, vs[0]);
     }
 
     for (const [sku, list] of itemsBySku) {

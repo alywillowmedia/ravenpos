@@ -657,7 +657,7 @@ describe('enable_items', () => {
         expect(t.calls('enable_shopify_item_sync')[0].args).toEqual({ p_item_id: id(1), p_available: 4, p_shopify_updated_at: '2026-12-10T09:00:00Z' });
     });
 
-    it('skips wrong_vendor, not_linked, untracked and already_enabled; reads items for the configured consignor only', async () => {
+    it('skips wrong_vendor, not_linked, no_count and already_enabled; reads items for the configured consignor only', async () => {
         const t = setup({
             tables: {
                 items: [
@@ -667,7 +667,7 @@ describe('enable_items', () => {
                     linked(4, { consignor_id: id(555) }), // another vendor's
                     linked(5, { sync_enabled: true }),
                     linked(6), // level timestamp null
-                    linked(7), // not tracked
+                    linked(7), // not tracked in Shopify, but Shopify holds a count: enabled like any other
                     linked(8), // not in Shopify at all
                 ],
             },
@@ -676,19 +676,74 @@ describe('enable_items', () => {
             webhooks: [hook],
         });
         const res = (await run(t, 'enable_items', { itemIds: [1, 2, 3, 4, 5, 6, 7, 8, 9].map(id) })) as { enabled: string[]; skipped: { itemId: string; reason: string }[] };
-        expect(res.enabled).toEqual([id(1)]);
+        expect(res.enabled).toEqual([id(1), id(7)]);
         expect(res.skipped).toEqual([
             { itemId: id(2), reason: 'not_linked' },
             { itemId: id(4), reason: 'wrong_vendor' },
             { itemId: id(5), reason: 'already_enabled' },
             { itemId: id(9), reason: 'wrong_vendor' }, // does not exist
-            { itemId: id(3), reason: 'untracked' },
-            { itemId: id(6), reason: 'untracked' },
-            { itemId: id(7), reason: 'untracked' },
+            { itemId: id(3), reason: 'no_count' },
+            { itemId: id(6), reason: 'no_count' },
             { itemId: id(8), reason: 'missing_in_shopify' },
         ]);
-        expect(t.calls('enable_shopify_item_sync')).toHaveLength(1);
+        expect(t.calls('enable_shopify_item_sync')).toHaveLength(2);
         for (const s of t.selects.filter((x) => x.table === 'items')) expect(s.q.eq).toEqual({ consignor_id: ALYWILLOW_CONSIGNOR_ID });
+    });
+
+    it('an item Shopify does not track takes Shopify\'s stored count, negative included, and is in the recovery point', async () => {
+        const t = setup({
+            tables: { items: [linked(1), linked(2)] },
+            variants: [variant(1, { tracked: false, available: -86 }), variant(2, { tracked: false, available: 0 })],
+            rpc: enableRpc,
+            webhooks: [hook],
+        });
+        const res = (await run(t, 'enable_items', { itemIds: [id(1), id(2)] })) as { enabled: string[] };
+        expect(res.enabled).toEqual([id(1), id(2)]);
+        expect(t.calls('snapshot_shopify_sync')[0].args).toEqual({
+            p_levels: [{ item_id: id(1), available: -86 }, { item_id: id(2), available: 0 }],
+            p_note: 'pre-enable',
+        });
+        expect(t.calls('enable_shopify_item_sync').map((c) => c.args!.p_available)).toEqual([-86, 0]);
+    });
+
+    it('records whether Shopify tracks each item before any item is enabled, only for the items it will try', async () => {
+        const t = setup({
+            tables: { items: [linked(1), linked(2), linked(3), linked(4)] },
+            variants: [variant(1), variant(2, { tracked: false, available: -3 }), variant(3, { tracked: false, available: null })],
+            rpc: enableRpc,
+            webhooks: [hook],
+        });
+        await run(t, 'enable_items', { itemIds: [1, 2, 3, 4].map(id) });
+        expect(t.calls('shopify_set_tracked_flags')).toHaveLength(1);
+        expect(t.calls('shopify_set_tracked_flags')[0].args).toEqual({
+            p_flags: [
+                { inventory_item_id: 'inv1', tracked: true },
+                { inventory_item_id: 'inv2', tracked: false },
+            ],
+        });
+        const order = t.log.filter((l) => l === 'db:rpc:shopify_set_tracked_flags' || l === 'db:rpc:enable_shopify_item_sync' || l === 'db:rpc:snapshot_shopify_sync');
+        // Flags first: if they cannot be recorded, no recovery point is left behind for a stage that never started.
+        expect(order).toEqual([
+            'db:rpc:shopify_set_tracked_flags',
+            'db:rpc:snapshot_shopify_sync',
+            'db:rpc:enable_shopify_item_sync',
+            'db:rpc:enable_shopify_item_sync',
+        ]);
+    });
+
+    it('enables nothing when the tracked flags cannot be recorded', async () => {
+        const t = setup({
+            tables: { items: [linked(1)] },
+            variants: [variant(1, { tracked: false, available: -2 })],
+            webhooks: [hook],
+            rpc: (fn) => {
+                if (fn === 'shopify_set_tracked_flags') throw new Error('flags failed');
+                return enableRpc(fn);
+            },
+        });
+        await expect(run(t, 'enable_items', { itemIds: [id(1)] })).rejects.toThrow('flags failed');
+        expect(t.calls('enable_shopify_item_sync')).toEqual([]);
+        expect(t.calls('snapshot_shopify_sync')).toEqual([]);
     });
 
     it('reads Shopify once for the whole batch', async () => {

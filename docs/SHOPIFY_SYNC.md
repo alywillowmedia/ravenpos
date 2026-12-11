@@ -160,16 +160,19 @@ Who does what:
 
 ### Release order (who does what)
 
-The release has two halves: the app (web and desktop) and the database and functions. Do it in this order:
+The release has two halves: the database and functions, and the app (web and desktop). **The database goes first.** Do it in this order:
 
-1. **Merge** the branch into `main`. Who: the developer.
-2. **Web app deploy.** Vercel builds the web app from `main` by itself after the merge. Who: the developer checks the Vercel deploy finished without an error.
-3. **Desktop build.** Pushing a tag that starts with `v` (for this release, v3.14.0) builds the Windows installer (`.github/workflows/electron-release.yml`). Who: the developer pushes the tag and checks the build finished.
-4. **Release steps 1 to 6 below** (pre-flight, backup, migrations, secrets, functions, scheduling). Who: the owner or the developer.
-5. **Every register updated** (release step 7). Who: the owner, at every register.
-6. **Only then stage 5** ("Enable a pilot"). Who: the owner.
+1. **Release steps 1 to 3 below** (pre-flight, backup, migrations), run from the branch. Who: the owner or the developer.
+2. **Merge** the branch into `main`. Who: the developer. Not before step 1: see below.
+3. **Web app deploy.** Vercel builds the web app from `main` by itself after the merge. Who: the developer checks the Vercel deploy finished without an error, then opens the public shop page and sees items on it.
+4. **Desktop build.** Pushing a tag that starts with `v` (for this release, v3.14.0) builds the Windows installer (`.github/workflows/electron-release.yml`). Who: the developer pushes the tag and checks the build finished.
+5. **Release steps 4 to 6 below** (secrets, functions, scheduling). Who: the owner or the developer.
+6. **Every register updated** (release step 7). Who: the owner, at every register.
+7. **Only then stage 5** ("Enable a pilot"). Who: the owner.
 
-Which mixed orderings are safe: until an item is enabled (stage 5) nothing is synced, so the app and the database can be updated in either order, and a register on the old version keeps working (sales, refunds, inventory edits). Once an item is synced, an old register can still sell it, but **its quantity edits and refund restocks on that item are refused** by the database. That is why **no item may be enabled until every register shows 3.14.0** in "What's new" (release step 7).
+Why the database goes first: the public shop pages of this build ask the database for a column (`shopify_tracked`) that migration 17 adds. Until that migration is applied the database refuses those requests, and the public pages show **no items for any vendor**. The other way round is safe: the previous web app and every register keep working unchanged on the updated database.
+
+Which mixed orderings are safe: with the migrations applied, the functions and the app can be updated in either order. Until an item is enabled (stage 5) nothing is synced, and a register on the old version keeps working (sales, refunds, inventory edits). Once an item is synced, an old register can still sell it, but **its quantity edits and refund restocks on that item are refused** by the database. That is why **no item may be enabled until every register shows 3.14.0** in "What's new" (release step 7).
 
 ### Release steps (production)
 
@@ -293,7 +296,7 @@ Run `supabase projects list`. The marker must be on the project you mean (the te
 
 Apply the migrations when the shop is quiet: several of them add triggers to the `items` table, which takes a brief lock and waits behind any long-running transaction.
 
-Then run `supabase migration list` (read-only) and confirm the ONLY files not yet applied are the sixteen listed below. If an older migration shows as not applied, STOP and ask your developer (for example `20260827120000_employee_inventory_access.sql`). In particular `20261115120000_cash_rounding.sql` **must already show as applied**: migration 8 below re-creates the register's sale function from that version (plus one line), so applying it without cash rounding would bring cash rounding in silently.
+Then run `supabase migration list` (read-only) and confirm the ONLY files not yet applied are the seventeen listed below. If an older migration shows as not applied, STOP and ask your developer (for example `20260827120000_employee_inventory_access.sql`). In particular `20261115120000_cash_rounding.sql` **must already show as applied**: migration 8 below re-creates the register's sale function from that version (plus one line), so applying it without cash rounding would bring cash rounding in silently.
 
 ```bash
 supabase db push
@@ -317,10 +320,31 @@ It applies these files, in this order (all under `supabase/migrations`):
 14. `20261210132000_shopify_delete_guard.sql` : a synced item cannot be deleted while it has changes that have not reached Shopify
 15. `20261210133000_shopify_kick_url_and_vault_notice.sql` : the worker kick trims a trailing slash off the project URL, and a failed Vault read leaves a notice in the database log
 16. `20261210134000_shopify_webhook_event_retention.sql` : the webhook log is indexed and keeps 30 days (housekeeping removes older entries; recovery points are never removed)
+17. `20261210135000_shopify_tracked_flag.sql` : remembers for each linked item whether Shopify tracks its quantity, and keeps a synced item that Shopify does not track on the public pages when its count is zero or below
 
-`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these sixteen files and nothing else. If it lists any other file, or fewer than sixteen new ones, answer no and ask your developer.
+`supabase db push` lists the files it is about to apply and asks you to confirm. The list must be exactly these seventeen files and nothing else. If it lists any other file, or fewer than seventeen new ones, answer no and ask your developer.
+
+On a project where the first sixteen were applied before file 17 existed (production, on 2026-12-11), the list is file 17 alone. Apply it **before** the web deploy that goes with it: the public pages of that build filter on the column this file adds, and show no items until it exists.
 
 Confirm: it finishes without an error. In the SQL editor, `select count(*) from shopify_outbox;` returns 0 and `select count(*) from shopify_config where is_active;` returns 0. If it stops with the duplicate-links message, go back to step 1a.
+
+Confirm the public read rules (file 17 changes them). In the SQL editor:
+
+```sql
+select policyname, qual
+from pg_policies
+where schemaname = 'public' and tablename = 'items' and cmd = 'SELECT'
+  and qual like '%quantity > 0%';
+```
+
+Every row must contain `shopify_tracked IS FALSE`. Keep a copy of the output.
+
+If file 17 stops with an error instead:
+
+- A message starting `Read policy` and ending `in a shape this migration does not know`: nothing was applied and nothing is broken. Send the message to your developer; it names the rule and prints its text.
+- A message about a lock timeout: the `items` table was busy for more than five seconds. Nothing was applied. Run `supabase db push` again at a quieter moment.
+
+To undo file 17: set each read rule back with `ALTER POLICY ... USING (...)`, replacing `((quantity > 0) OR ((sync_enabled IS TRUE) AND (shopify_tracked IS FALSE)))` with `(quantity > 0)`. Leave the column in place (unused, it changes nothing); dropping it would take these read rules with it. Do this only after the web app is back on a build that does not ask for the column.
 
 #### Release step 4. Function secrets
 
@@ -526,11 +550,17 @@ The groups it shows:
 
 | Group | Meaning | What happens later |
 |-------|---------|--------------------|
-| Matched | One RavenPOS item and one Shopify variant, tracked | These get linked in stage 4 |
+| Matched | One RavenPOS item and one Shopify variant that has a count at the chosen location. Whether Shopify tracks the quantity does not matter: Shopify stores a count either way. | These get linked in stage 4 and take Shopify's count in stage 5 |
 | Only in RavenPOS | No Shopify variant found, or the SKU is blank or a placeholder, or the same SKU is on two RavenPOS items | Left alone, unsynced, keep their current count |
-| Only in Shopify | No RavenPOS item found, including blank barcodes and `REMOVE` | Ignored. This feature creates no items. |
-| Duplicate barcodes | Several Shopify variants share a barcode | Never linked automatically |
-| Not tracked in Shopify | Shopify does not track inventory, or has no count at the chosen location | Not linked |
+| Only in Shopify | No RavenPOS item found, including `REMOVE` and variants with neither a barcode nor a usable SKU | Ignored. This feature creates no items. |
+| Duplicate barcodes | Several Shopify variants share a barcode, or a RavenPOS item's code is the Shopify SKU of a blank-barcode variant and of at least one other variant | Never linked automatically |
+| No count in Shopify | Shopify holds no count for the variant at the chosen location | Not linked |
+
+How a variant is found: by its barcode. A variant whose barcode is blank is found by its Shopify SKU instead, but only when no other variant in the store carries that SKU. A barcode always wins: a code that any variant carries as its barcode is never matched through a SKU.
+
+A match made through the Shopify SKU is weaker evidence than a barcode, because Shopify lets any number of products share a SKU. Each one is marked "matched by Shopify SKU" with the Shopify product name beside the RavenPOS name, and the Matched heading says how many there are. The CSV has the Shopify name in `shopify_name` and "barcode" or "Shopify SKU" in `matched_by`. **Read every SKU match and check the two names are the same product before stage 4.** If one is wrong, give the right Shopify variant a barcode equal to the RavenPOS SKU, or change the wrong variant's SKU, and run the preview again.
+
+Matched items that Shopify does not track are counted in the Matched heading and marked "(not tracked in Shopify)" in the list and in the CSV. They take the count Shopify has stored, which Shopify does not lower for online orders while tracking is off, so after the start only RavenPOS sales and edits move it (and are sent to Shopify like any other change). That stored count is often zero or below. Such an item stays on the public pages anyway, because Shopify keeps selling it; the 15-minute check re-reads the tracking switch, and an item goes back to the ordinary "count above zero" rule once Shopify tracks it.
 
 Known examples of duplicate barcodes from the July data are `ALY-SAL-PEL`, `ALY-SAL-PEL-BAG` and `ALY-LPU-001`. Read this report carefully. It is your first look at how well the two systems agree, including the RavenPOS and Shopify counts side by side for every match.
 
@@ -584,7 +614,7 @@ Items that are skipped appear under "Not enabled" with a reason:
 |--------------|---------------|
 | "Not one of the synced vendor’s items" | The item is not Alywillow's |
 | "Not linked to a Shopify product" | Do stage 4 first |
-| "Shopify is not tracking inventory for this product" | Turn on inventory tracking in Shopify |
+| "Shopify holds no count for this product at the chosen location" | Stock the product at the chosen location in Shopify, then enable it again |
 | "Sync was already on" | Nothing to do |
 | "Not found in Shopify at the chosen location" | The variant or its stock at this location is gone |
 | "Not tried yet: the call ran out of time" | Press "Continue enabling" |
@@ -648,7 +678,7 @@ Check: "Items with sync on" equals "Items linked". Watch "Status", "Alerts" and 
 
 Undo: pause and restore the **oldest** recovery point made during this stage: the one shown after your first press of "Enable the rest". Every round (and every "Continue enabling") makes its own point with the same label "Saved automatically before enabling items", differing only by time. Each point covers all of Alywillow's items, so restoring a later one only undoes the later rounds. Write the first id down when you see it.
 
-Items that never matched (Only in RavenPOS, duplicates, untracked) stay unsynced, with their old counts. Fix them in Shopify and run stages 2 to 5 for them again.
+Items that never matched (Only in RavenPOS, duplicates, no count in Shopify) stay unsynced, with their old counts. Fix them in Shopify and run stages 2 to 5 for them again.
 
 ---
 
@@ -993,6 +1023,13 @@ The code was written against the documented 2026-10 Shopify GraphQL schema (`cli
 12. [ ] Locations list, reading one item's count (the read-back after a send), and the permission check on every run.
 
 If any of these fails the page shows an error and the sync stops; nothing is applied by guess.
+
+### Items Shopify does not track: when the "stays on the public pages" rule is refreshed
+
+RavenPOS remembers Shopify's "Track quantity" switch per linked item. It is read when an item is enabled and again by every 15-minute check that completes. So:
+
+- Turning tracking on or off in Shopify takes up to 15 minutes to show on the public pages, and is not picked up while sync is paused.
+- If an untracked product is **deleted, archived or set to draft in Shopify**, RavenPOS still shows its item on the public pages at zero or below (a deleted one also raises "Linked products were not found in Shopify"). To take it off the public pages, set the item's Status to Inactive in RavenPOS.
 
 ### The Shopify API version
 

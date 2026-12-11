@@ -43,7 +43,7 @@ describe('buildLinkPreview', () => {
         expect(p.shopifyOnly).toEqual([]);
     });
 
-    it('never matches on the Shopify sku field', () => {
+    it('does not match on the Shopify sku when the variant has a barcode', () => {
         const p = buildLinkPreview([item('1', 'ALY-1')], [variant('v1', 'OTHER', { sku: 'ALY-1' })]);
         expect(p.matched).toEqual([]);
         expect(p.ravenOnly.map((i) => i.id)).toEqual(['1']);
@@ -88,13 +88,140 @@ describe('buildLinkPreview', () => {
         expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['v1']);
     });
 
-    it('matched but untracked or available null goes to untracked only', () => {
+    it('an item Shopify does not track is an ordinary match when Shopify holds a count for it', () => {
         const p = buildLinkPreview(
             [item('1', 'A'), item('2', 'B')],
-            [variant('v1', 'A', { tracked: false }), variant('v2', 'B', { available: null })],
+            [variant('v1', 'A', { tracked: false, available: -86 }), variant('v2', 'B', { tracked: false, available: 0 })],
+        );
+        expect(p.matched.map((m) => m.item.id)).toEqual(['1', '2']);
+        expect(p.matched[0].variant.available).toBe(-86);
+        expect(p.untracked).toEqual([]);
+    });
+
+    it('a match with no count at the location goes to untracked only, tracked or not', () => {
+        const p = buildLinkPreview(
+            [item('1', 'A'), item('2', 'B')],
+            [variant('v1', 'A', { tracked: false, available: null }), variant('v2', 'B', { available: null })],
         );
         expect(p.matched).toEqual([]);
         expect(p.untracked.map((u) => u.item.id)).toEqual(['1', '2']);
+    });
+
+    describe('blank barcode falls back to the Shopify sku', () => {
+        it('matches on the sku when the barcode is null, empty or spaces', () => {
+            const p = buildLinkPreview(
+                [item('1', '809581213010'), item('2', 'aly-tea-fiy'), item('3', 'C')],
+                [
+                    variant('v1', null, { sku: '809581213010' }),
+                    variant('v2', '', { sku: ' ALY-TEA-FIY ' }),
+                    variant('v3', '   ', { sku: 'c' }),
+                ],
+            );
+            expect(p.matched.map((m) => [m.item.id, m.variant.variantId])).toEqual([['1', 'v1'], ['2', 'v2'], ['3', 'v3']]);
+            expect(p.ravenOnly).toEqual([]);
+            expect(p.shopifyOnly).toEqual([]);
+            expect(p.duplicateBarcodes).toEqual([]);
+        });
+
+        it('a barcode always wins: a blank-barcode variant sharing the code does not disturb the barcode match', () => {
+            // Seen in the live store: Vetiver oil has barcode ALY-EVE-001, Evergold has that as its sku and no barcode.
+            const p = buildLinkPreview(
+                [item('1', 'ALY-EVE-001')],
+                [variant('vetiver', 'ALY-EVE-001'), variant('evergold', null, { sku: 'ALY-EVE-001' })],
+            );
+            expect(p.matched.map((m) => m.variant.variantId)).toEqual(['vetiver']);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['evergold']);
+            expect(p.duplicateBarcodes).toEqual([]);
+        });
+
+        it('a sku that another variant also carries is not trusted: the item goes to duplicates, linked to neither', () => {
+            // Variant a has its own barcode but the same sku as the blank-barcode variant b: the sku does not say which one the item is.
+            const p = buildLinkPreview(
+                [item('1', 'ALY-X')],
+                [variant('a', 'UPC1', { sku: 'ALY-X' }), variant('b', null, { sku: 'aly-x' })],
+            );
+            expect(p.matched).toEqual([]);
+            expect(p.untracked).toEqual([]);
+            expect(p.ravenOnly).toEqual([]);
+            expect(p.duplicateBarcodes.map((d) => [d.barcode, d.item?.id, d.variants.map((v) => v.variantId)])).toEqual([['ALY-X', '1', ['b']]]);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['a']);
+        });
+
+        it('the variant with the barcode still matches its own item when its sku is shared', () => {
+            const p = buildLinkPreview(
+                [item('1', 'ALY-X'), item('2', 'UPC1')],
+                [variant('a', 'UPC1', { sku: 'ALY-X' }), variant('b', null, { sku: 'ALY-X' })],
+            );
+            expect(p.matched.map((m) => [m.item.id, m.variant.variantId])).toEqual([['2', 'a']]);
+            expect(p.duplicateBarcodes.map((d) => [d.item?.id, d.variants.map((v) => v.variantId)])).toEqual([['1', ['b']]]);
+            expect(p.shopifyOnly).toEqual([]);
+        });
+
+        it('a shared sku that no item uses is just Shopify-only', () => {
+            const p = buildLinkPreview([], [variant('a', 'UPC1', { sku: 'ALY-X' }), variant('b', null, { sku: 'ALY-X' })]);
+            expect(p.duplicateBarcodes).toEqual([]);
+            expect(p.shopifyOnly.map((v) => v.variantId).sort()).toEqual(['a', 'b']);
+        });
+
+        it('a duplicated barcode still wins over the sku: the sku variant stays out of the duplicate group', () => {
+            const p = buildLinkPreview(
+                [item('1', 'X')],
+                [variant('v1', 'X'), variant('v2', 'x'), variant('v3', null, { sku: 'X' })],
+            );
+            expect(p.duplicateBarcodes).toHaveLength(1);
+            expect(p.duplicateBarcodes[0].variants.map((v) => v.variantId)).toEqual(['v1', 'v2']);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['v3']);
+            expect(p.matched).toEqual([]);
+        });
+
+        it('two blank-barcode variants sharing a sku that an item has are a duplicate group with the item', () => {
+            const p = buildLinkPreview(
+                [item('1', 'Z-CM5-ZC')],
+                [variant('v1', null, { sku: 'Z-CM5-ZC' }), variant('v2', '', { sku: 'z-cm5-zc' })],
+            );
+            expect(p.matched).toEqual([]);
+            expect(p.ravenOnly).toEqual([]);
+            expect(p.duplicateBarcodes).toHaveLength(1);
+            expect(p.duplicateBarcodes[0].barcode).toBe('Z-CM5-ZC');
+            expect(p.duplicateBarcodes[0].item?.id).toBe('1');
+            expect(p.duplicateBarcodes[0].variants.map((v) => v.variantId)).toEqual(['v1', 'v2']);
+        });
+
+        it('blank-barcode variants sharing a sku that no item has stay in shopifyOnly', () => {
+            const p = buildLinkPreview([], [variant('v1', null, { sku: 'Z-CM5-ZC' }), variant('v2', null, { sku: 'Z-CM5-ZC' })]);
+            expect(p.duplicateBarcodes).toEqual([]);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['v1', 'v2']);
+        });
+
+        it('a REMOVE barcode never falls back to the sku', () => {
+            const p = buildLinkPreview([item('1', 'A')], [variant('v1', 'REMOVE', { sku: 'A' })]);
+            expect(p.matched).toEqual([]);
+            expect(p.ravenOnly.map((i) => i.id)).toEqual(['1']);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['v1']);
+        });
+
+        it('a blank, null or REMOVE sku never matches', () => {
+            const p = buildLinkPreview(
+                [item('1', 'REMOVE'), item('2', '')],
+                [variant('v1', null, { sku: 'remove' }), variant('v2', null, { sku: null }), variant('v3', '', { sku: ' ' })],
+            );
+            expect(p.matched).toEqual([]);
+            expect(p.duplicateBarcodes).toEqual([]);
+            expect(p.shopifyOnly.map((v) => v.variantId).sort()).toEqual(['v1', 'v2', 'v3']);
+        });
+
+        it('items colliding after normalization do not match through the sku either', () => {
+            const p = buildLinkPreview([item('1', 'abc'), item('2', 'ABC')], [variant('v1', null, { sku: 'ABC' })]);
+            expect(p.matched).toEqual([]);
+            expect(p.ravenOnly.map((i) => i.id)).toEqual(['1', '2']);
+            expect(p.shopifyOnly.map((v) => v.variantId)).toEqual(['v1']);
+        });
+
+        it('a sku match with no count at the location goes to untracked', () => {
+            const p = buildLinkPreview([item('1', 'A')], [variant('v1', null, { sku: 'A', available: null })]);
+            expect(p.matched).toEqual([]);
+            expect(p.untracked.map((u) => u.variant.variantId)).toEqual(['v1']);
+        });
     });
 
     it('item with no variant goes to ravenOnly', () => {
@@ -136,7 +263,7 @@ describe('buildLinkPreview', () => {
         const items = [item('1', 'A'), item('2', 'B'), item('3', 'C'), item('4', 'D'), item('5', 'E'), item('6', '')];
         const variants = [
             variant('v1', 'a'),
-            variant('v2', 'B', { tracked: false }),
+            variant('v2', 'B', { available: null }),
             variant('v3', 'C'),
             variant('v4', 'c'),
             variant('v5', 'ZZ'),
@@ -176,6 +303,10 @@ describe('property: generated mixed fixture', () => {
         } else if (kind === 6) {
             items.push(item(`i${i}`, i % 20 === 6 ? '' : 'REMOVE'));
             variants.push(variant(`v${i}`, i % 20 === 6 ? null : 'remove'));
+        } else if (kind === 7) {
+            // Blank barcode: matched through the Shopify sku.
+            items.push(item(`i${i}`, code));
+            variants.push(variant(`v${i}`, null, { sku: code.toLowerCase() }));
         } else {
             items.push(item(`i${i}`, code));
             variants.push(variant(`v${i}`, code));

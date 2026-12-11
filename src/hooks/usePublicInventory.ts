@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import type { Item } from '../types';
 import { slugifyStorefrontName } from '../lib/storefront';
+import { PUBLIC_IN_STOCK_FILTER } from '../lib/publicStock';
 
 export interface PublicFilters {
     search: string;
@@ -127,7 +128,7 @@ export function usePublicInventory() {
                 `)
                 .eq('is_listed', true)
                 .eq('storefront_featured', true)
-                .gt('quantity', 0)
+                .or(PUBLIC_IN_STOCK_FILTER)
                 .eq('consignor.is_active', true)
                 .eq('consignor.storefront_show_items', true)
                 .not('image_url', 'is', null)
@@ -174,7 +175,7 @@ export function usePublicInventory() {
                 )
                 .eq('id', id)
                 .eq('is_listed', true)
-                .gt('quantity', 0)
+                .or(PUBLIC_IN_STOCK_FILTER)
                 .eq('consignor.is_active', true)
                 .eq('consignor.storefront_show_items', true)
                 .single();
@@ -242,7 +243,7 @@ export function usePublicInventory() {
                 .eq('consignor_id', vendorId)
                 .eq('sku', sku)
                 .eq('is_listed', true)
-                .gt('quantity', 0)
+                .or(PUBLIC_IN_STOCK_FILTER)
                 .eq('consignor.is_active', true)
                 .eq('consignor.storefront_show_items', true)
                 .maybeSingle();
@@ -303,7 +304,7 @@ export function usePublicInventory() {
                     `,
                         { count: 'exact' }
                     )
-                    .gt('quantity', 0)
+                    .or(PUBLIC_IN_STOCK_FILTER)
                     .eq('is_listed', true)
                     .eq('show_in_public_browse', true)
                     .eq('consignor.is_active', true)
