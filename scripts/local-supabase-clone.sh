@@ -316,7 +316,8 @@ test_shopify() {
 
   local migration_file test_file test_output
   for migration_file in \
-    "${ROOT_DIR}"/supabase/migrations/20261210*.sql; do
+    "${ROOT_DIR}"/supabase/migrations/20261210*.sql \
+    "${ROOT_DIR}"/supabase/migrations/20261219*.sql; do
     [[ -f "$migration_file" ]] || continue
     printf 'Applying %s\n' "${migration_file#${ROOT_DIR}/}"
     # `supabase db push` on the hosted project connects without "extensions" on the
