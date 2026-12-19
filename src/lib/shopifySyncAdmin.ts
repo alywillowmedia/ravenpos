@@ -77,7 +77,7 @@ export type AdminActionResult = {
     save_config: { saved: boolean; storeName: string; locationId: string; locationName: string; syncPaused: boolean };
     link_preview: { preview: LinkPreviewData; csv: string; previewHash: string };
     snapshot: { batchId: string; items: number; levelsRecorded: number };
-    link: { linked: number };
+    link: { linked: number; linkedPacks?: number };
     enable_items: { enabled: string[]; skipped: { itemId: string; reason: string }[]; snapshotBatchId: string | null };
     pause: { paused: boolean };
     resume_preview: ResumeResult;

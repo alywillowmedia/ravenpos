@@ -583,7 +583,7 @@ describe('link_preview, snapshot and link', () => {
         const hash = await hashOfFixture();
         const t = setup({ tables: tables(), variants, rpc: (fn) => (fn === 'link_shopify_items' ? 2 : undefined) });
         const res = await run(t, 'link', { batchId: BATCH, previewHash: hash });
-        expect(res).toEqual({ linked: 2 });
+        expect(res).toEqual({ linked: 2, linkedPacks: 0 });
         const args = t.calls('link_shopify_items')[0].args as { p_batch_id: string; p_links: { item_id: string }[] };
         expect(args.p_batch_id).toBe(BATCH);
         expect(args.p_links.map((l) => l.item_id).sort()).toEqual([id(1), id(2)]);
@@ -1086,6 +1086,33 @@ describe('packs', () => {
         await run(t, 'enable_items', { itemIds: [id(2), id(3)] });
         expect(t.calls('enable_shopify_item_sync')).toHaveLength(2);
         expect(t.calls('shopify_sync_packs')).toHaveLength(1);
+    });
+
+    const linkSetup = (packOver: Row = {}) =>
+        setup({
+            tables: {
+                items: [item(1, { shopify_inventory_item_id: 'inv1' }), item(2, packOver)],
+                shopify_sync_snapshots: [{ batch_id: BATCH, item_id: id(1) }, { batch_id: BATCH, item_id: id(2) }],
+            },
+            variants: [variant(1), bundle(2)],
+            rpc: (fn) => (fn === 'link_shopify_items' ? 2 : undefined),
+        });
+    const linkHash = async () => previewHashOf([{ item: { id: id(1), sku: 'SKU1', name: '', quantity: 5 }, variant: variant(1) }]);
+
+    it('linking writes the link for a pack entry', async () => {
+        const t = linkSetup();
+        const res = await run(t, 'link', { batchId: BATCH, previewHash: await linkHash() });
+        expect(res).toEqual({ linked: 2, linkedPacks: 1 });
+        const links = t.calls('link_shopify_items')[0].args?.p_links as Row[];
+        expect(links).toContainEqual({ item_id: id(2), shopify_product_id: 'p2', shopify_variant_id: 'v2', shopify_inventory_item_id: 'inv2' });
+    });
+
+    it('a pack already linked to the same variant is not re-linked', async () => {
+        const t = linkSetup({ shopify_inventory_item_id: 'inv2' });
+        const res = await run(t, 'link', { batchId: BATCH, previewHash: await linkHash() });
+        expect(res).toMatchObject({ linkedPacks: 0 });
+        const links = t.calls('link_shopify_items')[0].args?.p_links as Row[];
+        expect(links.map((l) => l.item_id)).not.toContain(id(2));
     });
 
     it('resume_preview returns packChanges', async () => {

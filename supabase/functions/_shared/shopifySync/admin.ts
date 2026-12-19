@@ -466,18 +466,21 @@ async function link(deps: AdminDeps, req: { batchId: string; previewHash: string
 
     const preview = await buildPreview(deps, config, deps.createShopify(config.storeName));
     if ((await previewHashOf(preview.matched)) !== req.previewHash) fail('Preview is out of date');
-    if (preview.matched.length === 0) fail('Nothing to link');
+    // Bundle parents are linked like any other pair (with their own Shopify ids), unless already linked to that variant.
+    const packLinks = preview.packs.filter((k) => k.item.shopifyInventoryItemId !== k.variant.inventoryItemId);
+    if (preview.matched.length === 0 && packLinks.length === 0) fail('Nothing to link');
 
     const linked = await deps.db.rpc<number>('link_shopify_items', {
         p_batch_id: req.batchId,
-        p_links: preview.matched.map((m) => ({
+        p_links: [...preview.matched, ...packLinks].map((m) => ({
             item_id: m.item.id,
             shopify_product_id: m.variant.productId,
             shopify_variant_id: m.variant.variantId,
             shopify_inventory_item_id: m.variant.inventoryItemId,
         })),
     });
-    return { linked };
+    // `linked` is the database's count and includes the packs; `linkedPacks` says how many of the links were packs.
+    return { linked, linkedPacks: packLinks.length };
 }
 
 type PackStatusRow = {
