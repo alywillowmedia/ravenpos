@@ -15,6 +15,33 @@ export interface WhatsNewRelease {
 
 export const RELEASES: WhatsNewRelease[] = [
     {
+        version: '3.15.0',
+        notes: {
+            admin: [
+                {
+                    title: 'Alywillow sets and cases count from the single',
+                    body: 'Sets and cases made in Shopify with the Alywillow Cases app (for example WARRIOR Bar Set of 12) no longer keep a count of their own. Selling, refunding or adjusting one moves the single item by the set size, in RavenPOS and in Shopify, and the set shows how many full sets the singles make. Sales are never blocked. The Shopify setup page lists these sets in a new Packs section.',
+                },
+                {
+                    title: 'Stock totals leave sets out',
+                    body: 'Inventory, dashboard and consignor report totals no longer count a set on top of the singles it is made from.',
+                },
+            ],
+            employee: [
+                {
+                    title: 'Selling Alywillow sets',
+                    body: 'Ring up a set (for example WARRIOR Bar Set of 12) as usual. It takes the right number of single bars off the count. To fix a set\'s count, adjust the single item instead: the set\'s count follows it.',
+                },
+            ],
+            vendor: [
+                {
+                    title: 'Sets made in Shopify',
+                    body: 'If your items sync with your Shopify store, sets and cases made there with a bundle app now take their count from the single item they hold. Change the single\'s count and the set follows. Payouts are unchanged.',
+                },
+            ],
+        },
+    },
+    {
         version: '3.14.0',
         notes: {
             admin: [
