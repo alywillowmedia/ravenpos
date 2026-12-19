@@ -2,6 +2,7 @@
 -- Idempotent (CREATE OR REPLACE). Writes nothing and takes no locks when p_dry_run is true.
 --
 -- Input: [{"inventory_item_id", "component_inventory_item_id", "pack_size", "multi_component"}, ...]
+--   Must be a JSON array (possibly empty); NULL or any other JSON type raises 22023.
 -- Output: ordered (sku, item_id) array of changes:
 --   {item_id, sku, name, change, old_quantity, new_quantity, pack_size, single_item_id, voided_rows, reason}
 --   change: became_pack | size_changed | single_changed | no_longer_pack | unsupported
@@ -128,7 +129,7 @@ SET search_path = public
 AS $$
 DECLARE
   c_consignor constant uuid := public.shopify_sync_consignor_id();
-  v_bundles jsonb := COALESCE(p_bundles, '[]'::jsonb);
+  v_bundles jsonb := p_bundles;
   v_result jsonb := '[]'::jsonb;
   v_ids uuid[];
   v_changed uuid[] := ARRAY[]::uuid[];
@@ -142,6 +143,13 @@ DECLARE
   v_new_qty integer;
   v_reason text;
 BEGIN
+  -- A missing or malformed list must not read as "Shopify reports no bundles", which would turn every
+  -- pack back into an ordinary item. Callers always send an array (possibly empty).
+  IF p_bundles IS NULL OR jsonb_typeof(p_bundles) <> 'array' THEN
+    RAISE EXCEPTION 'shopify_sync_packs: p_bundles must be a JSON array'
+      USING ERRCODE = '22023';
+  END IF;
+
   SELECT COALESCE(array_agg(i.id ORDER BY i.sku, i.id), ARRAY[]::uuid[]) INTO v_ids
   FROM public.items i
   WHERE i.pack_of_item_id IS NOT NULL

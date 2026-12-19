@@ -173,6 +173,18 @@ SELECT is((SELECT e->>'change' FROM jsonb_array_elements(public.shopify_sync_pac
            WHERE e->>'item_id' = :'item_n'), 'cleared_not_synced', 'pack with own sync off is cleared');
 SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'item_n'), NULL, 'N pack columns cleared');
 
+-- A missing or malformed bundle list is refused, never read as "no bundles" (which would clear every pack).
+CREATE TEMP TABLE packs_before AS
+SELECT COUNT(*)::int AS packs FROM public.items WHERE pack_of_item_id IS NOT NULL;
+SELECT throws_ok($$SELECT public.shopify_sync_packs(NULL, false)$$, '22023',
+  'shopify_sync_packs: p_bundles must be a JSON array', 'a NULL bundle list is refused');
+SELECT throws_ok($$SELECT public.shopify_sync_packs('{}'::jsonb, false)$$, '22023',
+  'shopify_sync_packs: p_bundles must be a JSON array', 'a JSON object instead of an array is refused');
+SELECT throws_ok($$SELECT public.shopify_sync_packs('null'::jsonb, true)$$, '22023',
+  'shopify_sync_packs: p_bundles must be a JSON array', 'a JSON null is refused, preview included');
+SELECT is((SELECT COUNT(*)::int FROM public.items WHERE pack_of_item_id IS NOT NULL), (SELECT packs FROM packs_before),
+  'no pack was cleared by the refused calls');
+
 -- Client roles may not call it.
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
 SELECT set_config('request.jwt.claim.sub', :'admin_id', TRUE);
