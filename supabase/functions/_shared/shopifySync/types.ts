@@ -44,6 +44,8 @@ export type ShopifyVariantRow = {
     levelUpdatedAt: string | null;
     pack: { componentInventoryItemId: string; quantity: number } | null;
     multiComponent: boolean;
+    // True exactly when Shopify says requiresComponents, even if the components are missing or malformed.
+    isBundle: boolean;
 };
 
 export type InventoryLevel = { available: number; updatedAt: string };

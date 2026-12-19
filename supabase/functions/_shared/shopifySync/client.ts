@@ -380,6 +380,7 @@ export function createShopifyClient(deps: ShopifyClientDeps): ShopifyClient {
                         ? { componentInventoryItemId: fromGid(componentGid), quantity: only.quantity }
                         : null,
                     multiComponent: components.length > 1,
+                    isBundle: v.requiresComponents === true,
                 };
             });
         },
