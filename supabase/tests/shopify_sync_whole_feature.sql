@@ -460,8 +460,8 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'i10'), wf_proof.lvl(:'
   'phase 7: the admin sale took item 10 below zero (' || :q10 || ' sold)');
 SELECT cmp_ok((SELECT quantity FROM public.items WHERE id = :'i10'), '<', 0, 'phase 7: item 10 really is below zero');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'i11'), wf_proof.lvl(:'i11'::uuid) - 2, 'phase 7: the employee sale took 2 off item 11');
-SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE reason IS NULL AND delta < 0
-           AND item_id IN (:'i9', :'i10', :'i11')), 3, 'phase 7: the three sold items each queued one change with no reason');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE reason = 'sale' AND delta < 0
+           AND item_id IN (:'i9', :'i10', :'i11')), 3, 'phase 7: the three sold items each queued one change with reason sale');
 SELECT is((SELECT count(*)::int FROM public.sale_items WHERE sale_id IN (:'sale1', :'sale2') AND consignor_id = :'aly'), 3,
   'phase 7: the sale lines were written for Alywillow');
 SELECT * FROM wf_proof.check_phase('phase 7 (sales)', 2, 3);
@@ -904,7 +904,7 @@ RESET ROLE;
 SELECT quantity AS real_after FROM public.items WHERE id = :'real_pos' \gset
 SELECT (SELECT quantity FROM public.items WHERE id = :'i12') AS aly_after,
        (SELECT count(*) FROM public.shopify_outbox WHERE item_id = :'real_pos') AS real_rows,
-       (SELECT count(*) FROM public.shopify_outbox WHERE item_id = :'i12' AND delta = -1 AND reason IS NULL AND status = 'pending') AS aly_rows,
+       (SELECT count(*) FROM public.shopify_outbox WHERE item_id = :'i12' AND delta = -1 AND reason = 'sale' AND status = 'pending') AS aly_rows,
        (SELECT count(*) FROM public.shopify_outbox) - :outbox_before_mixed AS rows_added,
        (SELECT count(*) FROM public.shopify_outbox o JOIN public.items i ON i.id = o.item_id WHERE i.consignor_id IS DISTINCT FROM :'aly') AS other_rows \gset
 ROLLBACK TO SAVEPOINT n13g;
