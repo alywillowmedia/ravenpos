@@ -609,7 +609,11 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
             if (typeof batch !== 'string' || batch === '') throw new Error('snapshot_shopify_sync returned no batch id');
             snapshotBatchId = batch;
         }
-        for (const row of ready) {
+        // Ordinary items first, bundles after (each group in request order): a pack listed before its single in the
+        // same request then finds the single already enabled.
+        const isBundleRow = (row: Row) => byInventoryItem.get(row.shopify_inventory_item_id as string)?.isBundle === true;
+        const ordered = [...ready.filter((row) => !isBundleRow(row)), ...ready.filter(isBundleRow)];
+        for (const row of ordered) {
             if (!outOfTime && deps.now() - started >= ENABLE_BUDGET_MS) outOfTime = true;
             if (outOfTime) {
                 skipped.push({ itemId: row.id, reason: 'not_attempted' });

@@ -1076,6 +1076,22 @@ describe('packs', () => {
         }
     });
 
+    it('a pack listed before its single in the same request is enabled too', async () => {
+        const t = packSetup(false);
+        const res = (await run(t, 'enable_items', { itemIds: [id(2), id(1)] })) as {
+            enabled: string[];
+            skipped: { itemId: string; reason: string }[];
+        };
+        expect(res.skipped).toEqual([]);
+        expect([...res.enabled].sort()).toEqual([id(1), id(2)].sort());
+        // The single is enabled first, with its own count; then the pack, from the single's count.
+        expect(t.calls('enable_shopify_item_sync').map((c) => c.args)).toEqual([
+            { p_item_id: id(1), p_available: 30, p_shopify_updated_at: '2026-12-10T09:00:00Z' },
+            { p_item_id: id(2), p_available: 2, p_shopify_updated_at: '2026-12-10T09:00:00Z' },
+        ]);
+        expect(t.calls('shopify_sync_packs')).toHaveLength(1);
+    });
+
     it('shopify_sync_packs runs once for several packs', async () => {
         const t = setup({
             tables: { items: [linked(1, { sync_enabled: true }), linked(2), linked(3)] },
