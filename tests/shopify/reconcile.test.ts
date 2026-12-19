@@ -903,9 +903,16 @@ describe('packs in reconcile', () => {
     });
 
     it('scheduled run continues without packs when the pack sync fails, and alerts', async () => {
-        const t = setup({ cands: [cand(1)], rpc: (fn) => { if (fn === 'shopify_sync_packs') throw new Error('boom'); } });
+        const t = setup({
+            cands: [cand(1), cand(9, { missing_in_shopify: true, shopify_available: null, expected: null })],
+            variants: [variant(1), bundle],
+            linked: 1,
+            rpc: (fn) => { if (fn === 'shopify_sync_packs') throw new Error('boom'); },
+        });
         const res = await runReconcile(t.deps, 'scheduled');
         expect(res.applied).toBe(1);
+        expect(res.corrections.map((r) => r.itemId)).toEqual(['item-1']);
+        expect(t.alertKinds()).not.toContain('variant_missing');
         expect(t.inserts.find((i) => i.row.kind === 'reconcile_failed')?.row.detail).toMatchObject({ source: 'packs' });
     });
 
@@ -941,6 +948,23 @@ describe('packs in reconcile', () => {
         expect(alerts).toHaveLength(1);
         expect(alerts[0].row.detail).toEqual({ total: 1, items: [{ sku: 'SKU-9', reason: 'single_not_synced' }] });
         expect(t.callsTo('shopify_recent_alert_exists').length).toBeGreaterThan(0);
+    });
+
+    it('the wrong-location guard still fires with a pack linked and every single missing', async () => {
+        const miss = (n: number) => cand(n, { missing_in_shopify: true, shopify_available: null, expected: null });
+        const t = setup({ cands: [miss(1), miss(2), miss(9)], variants: [variant(5), bundle], linked: 2, rpc: packRpc([]) });
+        const res = await runReconcile(t.deps, 'scheduled');
+        expect(res.stopped).toBe('all_missing');
+        expect(t.alertKinds()).toEqual(['reconcile_failed']);
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+    });
+
+    it('the guard does not fire when one single is present', async () => {
+        const miss = (n: number) => cand(n, { missing_in_shopify: true, shopify_available: null, expected: null });
+        const t = setup({ cands: [cand(1), miss(2), miss(3), miss(9)], variants: [variant(1), bundle], linked: 3, rpc: packRpc([]) });
+        const res = await runReconcile(t.deps, 'scheduled');
+        expect(res.stopped).toBeNull();
+        expect(t.alertKinds()).toContain('variant_missing');
     });
 
     it('hashCorrections changes when pack changes differ', async () => {
