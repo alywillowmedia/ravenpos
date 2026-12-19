@@ -28,8 +28,12 @@ export function packAdjustHint(packSize: number, singleName: string, adjustBy: n
 
 export function packChangeText(c: PackChange): string {
     switch (c.change) {
-        case 'became_pack':
-            return `${c.name} will become a pack of ${c.packSize ?? '?'} × its single; its own count of ${c.oldQuantity ?? 0} will be dropped`;
+        case 'became_pack': {
+            const base = `${c.name} will become a pack of ${c.packSize ?? '?'} × its single; its own count of ${c.oldQuantity ?? 0} will be dropped`;
+            const voided = c.voidedRows ?? 0;
+            if (voided <= 0) return base;
+            return `${base}, and ${voided} unsent ${voided === 1 ? 'change' : 'changes'} for it will be dropped`;
+        }
         case 'size_changed':
             return `${c.name} is now a pack of ${c.packSize ?? '?'}`;
         case 'single_changed':

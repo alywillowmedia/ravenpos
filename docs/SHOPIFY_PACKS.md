@@ -42,7 +42,39 @@ Before packs go live, turn on tracking for the single and enter a real physical 
 
 ---
 
-## 3. Rollout steps
+## 3. Release and rollout steps
+
+### Release steps (for whoever runs the release)
+
+Ship with sync **paused**, following `docs/SHOPIFY_SYNC.md`, section 4, for pointing the tools at the right project, pausing and the checks after each step. In this order:
+
+1. **Database: apply the five new migration files, in this order, before deploying any function.** The functions below call database functions these files create, so the database goes first.
+   1. `supabase/migrations/20261219120000_shopify_packs_core.sql`
+   2. `supabase/migrations/20261219121000_shopify_packs_stock_paths.sql`
+   3. `supabase/migrations/20261219122000_shopify_sync_packs_rpc.sql`
+   4. `supabase/migrations/20261219123000_shopify_linked_count_packs.sql`
+   5. `supabase/migrations/20261219124000_shopify_adjust_requests.sql`
+
+   ```
+   supabase db push
+   ```
+
+   The list it shows before asking you to confirm must be exactly these five files. If it shows any other file, answer no and ask your developer. A message about a lock timeout means the `items` table was busy for more than five seconds and nothing was applied from that file: run it again at a quieter moment.
+2. **Edge functions: redeploy the four Shopify sync functions.** Each one imports shared code that changed for packs (`supabase/functions/_shared/shopifySync/client.ts`, `supabase/functions/_shared/shopifySync/reconcile.ts` or `supabase/functions/_shared/shopifySync/admin.ts`, directly or through `supabase/functions/_shared/shopifyReconcileDeps.ts` and `supabase/functions/_shared/shopifySync/webhook.ts`):
+
+   ```
+   supabase functions deploy shopify-sync-admin
+   supabase functions deploy shopify-reconcile
+   supabase functions deploy shopify-sync-worker
+   supabase functions deploy shopify-webhook
+   ```
+
+   No other function imports these files.
+3. **Frontend: merge to `main`.** Vercel builds the web app from `main` by itself. Check that the deploy finished without an error.
+
+Then do the rollout below.
+
+### Rollout steps
 
 Do these in order, with sync **paused** (see `docs/SHOPIFY_SYNC.md`, section 4, for how to ship and pause).
 
@@ -51,14 +83,19 @@ Do these in order, with sync **paused** (see `docs/SHOPIFY_SYNC.md`, section 4, 
 3. **Run the preview.** On the Shopify sync page, press "Check pending pack changes" in the Packs section. It should show:
    - WARRIOR Set of 12 Bars as a pack of 12 from Individual Bar, with its own old count about to be dropped;
    - the case-line variant too, if it is linked;
-   - no `variant_missing` alert.
+   - no new `variant_missing` alert.
+
+   An older `variant_missing` alert for the set (raised before this release, when RavenPOS still expected the set to have its own count in Shopify) stays listed until someone acknowledges it. That is expected: acknowledge it once the preview shows the set as a pack.
+
+   If the preview says unsent changes for the set will be dropped (for example "and 2 unsent changes for it will be dropped"), those are changes to the set's own count that RavenPOS has not sent to Shopify yet, usually set sales or adjustments made at the register while paused. They are dropped, not moved onto Individual Bar.
+4. **Recount Individual Bar right before you confirm.** Count the bars again and enter the count in Shopify the same way as in step 1, then confirm straight away, with no set sold at the register between the recount and the confirm. Why: until you confirm, the set is still an ordinary item. A set sold at the register before the confirm is queued as a change to the set's own count, and when the set becomes a pack that queued change is dropped. The 12 bars it took never come off Individual Bar. A recount just before the confirm already reflects those bars leaving the shelf; a set sold after the recount does not.
 
    Then confirm, to resume the sync. Resuming also applies the pending pack changes.
-4. **Pilot.**
+5. **Pilot.**
    - Sell one set in RavenPOS. Individual Bar should drop by 12 in RavenPOS and in Shopify, and the set's count should follow.
    - Refund it. The 12 bars should come back.
    - Sell one set online. RavenPOS should show Individual Bar down by 12 and the set's count updated.
-5. **Only then make more packs** in Alywillow Cases. Each new pack is picked up at the next check, and the Packs section or an alert shows it.
+6. **Only then make more packs** in Alywillow Cases. Each new pack is picked up at the next check, and the Packs section or an alert shows it.
 
 ### The order for linking and enabling
 
@@ -76,9 +113,11 @@ If you try to enable the pack first, it is skipped with "This is a pack; turn sy
 
 RavenPOS raises a `pack_unsupported` alert ("A Shopify bundle could not be set up as a pack") when it finds a Shopify bundle it cannot use. The item is left as an ordinary item with its own count, and it is not counted from anything. The Packs section lists it under "Shopify bundles RavenPOS can't use as packs" with one of these reasons.
 
+**Its sales and adjustments change RavenPOS only. They never reach Shopify**, and Shopify's count is never copied back to it. That is true even though the item editor still says "Synced with Shopify" for it. Shopify ignores a bundle's own count, so sending changes for it would do nothing. When the bundle is marked unsupported, any of its changes still waiting to be sent are dropped. Keep its RavenPOS count right by hand until the cause below is fixed.
+
 | Reason | What it means | What to do |
 | --- | --- | --- |
-| `single_not_synced` | The bundle's single is not linked in RavenPOS, or sync is off for it. | Link the single, turn sync on for it, and the next check sets the pack up. If Shopify is not tracking the single, do the first step of section 3 first. |
+| `single_not_synced` | The bundle's single is not linked in RavenPOS, or sync is off for it. | Link the single, turn sync on for it, and the next check sets the pack up. If Shopify is not tracking the single, do the first rollout step of section 3 first. |
 | `multi_component` | The bundle holds several different items (for example a gift set of three products). RavenPOS only supports one item times a number. | Nothing to fix in RavenPOS. It is left alone on purpose. If you need it as a pack, rebuild it in Alywillow Cases as one item times a number. |
 | `invalid_component` | The bundle's size is missing or less than 1, or it is made of itself or of another bundle. | Fix the bundle in Alywillow Cases so it is a plain number of one ordinary item. |
 
@@ -98,7 +137,7 @@ Do not try to edit the pack's count directly. RavenPOS refuses it.
 
 **A pack's count differs between RavenPOS and Shopify.** Check the single's count in both places first. The pack follows the single.
 
-**A pack stops being a pack in Shopify.** The next check turns it back into an ordinary item and drops any queued changes that were for it. It gets its own count at the next check after that.
+**A pack stops being a pack in Shopify.** The next check turns it back into an ordinary item. Nothing queued is dropped: a pack never has queued changes of its own, because its movements are queued on the single. It gets its own count from Shopify at the next check after that.
 
 **Something else.** Pause the sync (`docs/SHOPIFY_SYNC.md`, section 5) and ask a developer.
 
@@ -111,4 +150,5 @@ Do not try to edit the pack's count directly. RavenPOS refuses it.
 - `pack_active_single`: the helper that says whether a pack's single is in a state to take its movements.
 - The `items` columns `pack_of_item_id`, `pack_size` and `pack_unsupported_reason`.
 - Reconcile runs the pack sync first, then works out corrections. Packs are left out of stock totals and of reconcile corrections.
-- Tests: `supabase/tests/shopify_sync_packs_core.sql`, `supabase/tests/shopify_sync_packs_rpc.sql`, `supabase/tests/shopify_sync_packs_stock_paths.sql` and the whole-feature case (phase 13h) in `supabase/tests/shopify_sync_whole_feature.sql`.
+- `shopify_adjust_requests`: the table that remembers each adjustment's request id, so a retried adjustment is applied once even for items whose changes are never sent to Shopify (unsupported bundles, packs whose single is not synced).
+- Tests: `supabase/tests/shopify_sync_packs_core.sql`, `supabase/tests/shopify_sync_packs_rpc.sql`, `supabase/tests/shopify_sync_packs_stock_paths.sql`, `supabase/tests/shopify_sync_adjust_replay.sql` and the whole-feature case (phase 13h) in `supabase/tests/shopify_sync_whole_feature.sql`.

@@ -33,6 +33,12 @@ describe('packAdjustHint', () => {
 describe('packChangeText', () => {
     it('writes the brief cases', () => {
         expect(packChangeText({ ...base, change: 'became_pack' })).toBe('Set of 12 Bars will become a pack of 12 × its single; its own count of 5 will be dropped');
+        expect(packChangeText({ ...base, change: 'became_pack', voidedRows: 2 })).toBe(
+            'Set of 12 Bars will become a pack of 12 × its single; its own count of 5 will be dropped, and 2 unsent changes for it will be dropped',
+        );
+        expect(packChangeText({ ...base, change: 'became_pack', voidedRows: 1 })).toBe(
+            'Set of 12 Bars will become a pack of 12 × its single; its own count of 5 will be dropped, and 1 unsent change for it will be dropped',
+        );
         expect(packChangeText({ ...base, change: 'no_longer_pack' })).toBe('Set of 12 Bars is no longer a pack; it keeps its own count again');
         expect(packChangeText({ ...base, change: 'unsupported', reason: 'single_not_synced' })).toBe('Set of 12 Bars is a Shopify bundle, but its single is not synced in RavenPOS');
         expect(packChangeText({ ...base, change: 'unsupported', reason: 'multi_component' })).toBe('Set of 12 Bars is a Shopify bundle of several items; RavenPOS leaves it alone');

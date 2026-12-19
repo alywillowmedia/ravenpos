@@ -636,4 +636,17 @@ describe('docs/SHOPIFY_PACKS.md names', () => {
         }
         expect(hasWord(ALL_CODE, 'variant_missing')).toBe(true);
     });
+
+    it('the release steps list every packs migration, in file order', () => {
+        const files = readdirSync(join(ROOT, 'supabase', 'migrations'))
+            .filter((f) => f.startsWith('20261219') && f.endsWith('.sql'))
+            .sort();
+        expect(files.length).toBe(5);
+        const positions = files.map((f) => PACKS_DOC.indexOf(`\`supabase/migrations/${f}\``));
+        for (const [i, f] of files.entries()) expect(positions[i], `${f} not in the release steps`).toBeGreaterThan(-1);
+        expect([...positions].sort((a, b) => a - b)).toEqual(positions);
+        for (const fn of ['shopify-sync-admin', 'shopify-reconcile', 'shopify-sync-worker', 'shopify-webhook']) {
+            expect(PACKS_DOC.includes(`supabase functions deploy ${fn}`), `${fn} not in the release steps`).toBe(true);
+        }
+    });
 });
