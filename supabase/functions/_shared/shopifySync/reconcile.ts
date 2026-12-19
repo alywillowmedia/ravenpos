@@ -1,5 +1,6 @@
 import { emailAlert } from './alerts.ts';
 import { alertExpiredChanges, runWatchdog } from './watchdog.ts';
+import type { ShopifyVariantRow } from './types.ts';
 import { checkScopesOrPause, errorMessage, logError, makeAlerter, type Alerter, type WorkerDeps } from './worker.ts';
 
 export const BREAKER_LIMIT = 25;
@@ -23,8 +24,56 @@ export type ReconcileRow = {
 
 export type ReconcileDeps = WorkerDeps & { webhookCallbackUrl: string };
 
+/** One change the pack sync made (or, in a preview, would make) to an item's pack setting. */
+export type PackChange = {
+    itemId: string;
+    sku: string;
+    name: string;
+    change: string;
+    oldQuantity: number | null;
+    newQuantity: number | null;
+    packSize: number | null;
+    singleItemId: string | null;
+    voidedRows: number;
+    reason: string | null;
+};
+
+type PackChangeRow = {
+    item_id: string;
+    sku: string;
+    name: string;
+    change: string;
+    old_quantity: number | null;
+    new_quantity: number | null;
+    pack_size: number | null;
+    single_item_id: string | null;
+    voided_rows: number;
+    reason: string | null;
+};
+
+export type BundleInput = {
+    inventory_item_id: string;
+    component_inventory_item_id: string | null;
+    pack_size: number | null;
+    multi_component: boolean;
+};
+
+/** Every Shopify bundle parent, malformed ones included (the database answers those as unsupported). */
+export function bundlesFromVariants(variants: ShopifyVariantRow[]): BundleInput[] {
+    return variants
+        .filter((v) => v.isBundle === true)
+        .map((v) => ({
+            inventory_item_id: v.inventoryItemId,
+            component_inventory_item_id: v.pack?.componentInventoryItemId ?? null,
+            pack_size: v.pack?.quantity ?? null,
+            multi_component: v.multiComponent,
+        }));
+}
+
 export type ReconcileResult = {
     corrections: ReconcileRow[];
+    /** What the pack sync did (preview: would do). Empty when the pack sync did not run. */
+    packChanges: PackChange[];
     applied: number;
     /** apply_shopify_inventory_level answered deferred, stale, unknown_item or not_enabled, or the level had no timestamp. */
     skipped: number;
@@ -65,7 +114,10 @@ export type FingerprintRow = Pick<ReconcileRow, 'itemId' | 'ravenposQuantity' | 
  * RavenPOS should end at) and the ids of the rows it cannot correct, each list sorted, so the order of the rows does not
  * matter. An empty set has a defined hash. Busy rows are included (a confirmed run applies them) and the busy flag itself is not.
  */
-export async function hashCorrections(rows: FingerprintRow[]): Promise<string> {
+export async function hashCorrections(
+    rows: FingerprintRow[],
+    packChanges: Pick<PackChange, 'itemId' | 'change' | 'packSize'>[] = [],
+): Promise<string> {
     const apply: string[] = [];
     const skipped: string[] = [];
     for (const r of rows) {
@@ -75,7 +127,8 @@ export async function hashCorrections(rows: FingerprintRow[]): Promise<string> {
             skipped.push(`skip ${r.itemId}`);
         }
     }
-    const text = ['reconcile-corrections-v1', ...apply.sort(), ...skipped.sort()].join('\n');
+    const packs = packChanges.map((p) => `pack ${p.itemId} ${p.change} ${p.packSize ?? 'none'}`);
+    const text = ['reconcile-corrections-v2', ...apply.sort(), ...skipped.sort(), ...packs.sort()].join('\n');
     const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
@@ -195,6 +248,7 @@ export async function ensureInventoryWebhook(
 export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opts: { previewHash?: string } = {}): Promise<ReconcileResult> {
     const result: ReconcileResult = {
         corrections: [],
+        packChanges: [],
         applied: 0,
         skipped: 0,
         errors: 0,
@@ -238,6 +292,50 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
         if (v.available != null) levels.push({ inventory_item_id: v.inventoryItemId, available: v.available });
     }
 
+    // (4b) Packs, before candidates, so a bundle parent is never treated as an ordinary item. With no variants the
+    // read is suspect and there are no bundles to report: skip (the guard below stops the run if items are linked).
+    const bundles = bundlesFromVariants(variants);
+    const bundleParents = new Set(bundles.map((b) => b.inventory_item_id));
+    const syncPacks = async (dryRun: boolean): Promise<PackChange[]> => {
+        const out = (await deps.db.rpc<PackChangeRow[] | null>('shopify_sync_packs', { p_bundles: bundles, p_dry_run: dryRun })) ?? [];
+        return out.map((c) => ({
+            itemId: c.item_id,
+            sku: c.sku,
+            name: c.name,
+            change: c.change,
+            oldQuantity: c.old_quantity,
+            newQuantity: c.new_quantity,
+            packSize: c.pack_size,
+            singleItemId: c.single_item_id,
+            voidedRows: c.voided_rows,
+            reason: c.reason,
+        }));
+    };
+    const alertUnsupported = async (changes: PackChange[]): Promise<void> => {
+        const bad = changes.filter((c) => c.change === 'unsupported');
+        if (bad.length === 0) return;
+        await alert(
+            'pack_unsupported',
+            { total: bad.length, items: bad.slice(0, MAX_SKUS_IN_ALERT).map((c) => ({ sku: c.sku, reason: c.reason })) },
+            REPEATING,
+        );
+    };
+    let packChanges: PackChange[] = [];
+    if (variants.length > 0) {
+        if (mode === 'scheduled') {
+            try {
+                packChanges = await syncPacks(false);
+                await alertUnsupported(packChanges);
+            } catch (e) {
+                result.errors++;
+                logError('could not sync packs', e);
+                await alert('reconcile_failed', { source: 'packs', error: errorMessage(e).slice(0, MAX_ERROR_CHARS) }, REPEATING);
+            }
+        } else {
+            packChanges = await syncPacks(true);
+        }
+    }
+
     // (5) Candidates.
     const candidates = (await deps.db.rpc<CandidateRow[] | null>('shopify_reconcile_candidates', { p_levels: levels })) ?? [];
 
@@ -258,7 +356,7 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
         throw new Error('Shopify returned no variants while linked items exist');
     }
 
-    const rows: ReconcileRow[] = candidates.map((c) => ({
+    const rows: ReconcileRow[] = candidates.filter((c) => !bundleParents.has(c.shopify_inventory_item_id)).map((c) => ({
         itemId: c.item_id,
         inventoryItemId: c.shopify_inventory_item_id,
         sku: c.sku,
@@ -272,16 +370,24 @@ export async function runReconcile(deps: ReconcileDeps, mode: ReconcileMode, opt
         levelUpdatedAt: updatedAtByInventoryItem.get(c.shopify_inventory_item_id) ?? null,
     }));
     result.corrections = rows;
+    result.packChanges = packChanges;
 
     // A confirmed run applies exactly what the admin previewed: the corrections are worked out again here, before
     // anything is applied or alerted, and a difference of any kind stops the run with sync still paused.
-    if (mode === 'confirmed' && (typeof opts.previewHash !== 'string' || (await hashCorrections(rows)) !== opts.previewHash)) {
+    if (mode === 'confirmed' && (typeof opts.previewHash !== 'string' || (await hashCorrections(rows, packChanges)) !== opts.previewHash)) {
         throw new PreviewOutOfDateError();
+    }
+
+    // The hash matched: now the pack changes the admin previewed are really made.
+    if (mode === 'confirmed' && variants.length > 0) {
+        packChanges = await syncPacks(false);
+        result.packChanges = packChanges;
+        await alertUnsupported(packChanges);
     }
 
     // Preview is read-only: the missing rows are already in the returned list.
     if (preview) {
-        result.previewHash = await hashCorrections(rows);
+        result.previewHash = await hashCorrections(rows, packChanges);
         return result;
     }
 

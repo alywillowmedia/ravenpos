@@ -3,6 +3,7 @@ import {
     BREAKER_LIMIT,
     PreviewOutOfDateError,
     ensureInventoryWebhook,
+    bundlesFromVariants,
     hashCorrections,
     previewHashFromBody,
     resolveReconcileMode,
@@ -864,5 +865,90 @@ describe('preview and confirm see the same state', () => {
         const confirmed = await runReconcile(t.deps, 'confirmed', { previewHash: preview.previewHash! });
         expect(confirmed.applied).toBe(1);
         expect(t.callsTo('set_shopify_sync_paused')).toHaveLength(1);
+    });
+});
+
+describe('packs in reconcile', () => {
+    const change = (over: Record<string, unknown> = {}) => ({
+        item_id: 'item-9', sku: 'SKU-9', name: 'Case', change: 'became_pack', old_quantity: 1, new_quantity: 12,
+        pack_size: 12, single_item_id: 'item-1', voided_rows: 0, reason: null, ...over,
+    });
+    const bundle = variant(9, { isBundle: true, pack: { componentInventoryItemId: 'inv-1', quantity: 12 } });
+    const packRpc = (changes: unknown[]) => (fn: string) => (fn === 'shopify_sync_packs' ? changes : undefined);
+
+    it('bundlesFromVariants includes every bundle row, malformed ones with nulls', () => {
+        expect(bundlesFromVariants([variant(1), bundle, variant(8, { isBundle: true, multiComponent: true })])).toEqual([
+            { inventory_item_id: 'inv-9', component_inventory_item_id: 'inv-1', pack_size: 12, multi_component: false },
+            { inventory_item_id: 'inv-8', component_inventory_item_id: null, pack_size: null, multi_component: true },
+        ]);
+    });
+
+    it('preview dry-runs packs and hides bundle parents from corrections', async () => {
+        const t = setup({ cands: [cand(1), cand(9, { missing_in_shopify: true, shopify_available: null, expected: null })], variants: [variant(1), bundle], rpc: packRpc([change()]) });
+        const res = await runReconcile(t.deps, 'preview');
+        expect(t.callsTo('shopify_sync_packs').map((c) => c.args?.p_dry_run)).toEqual([true]);
+        expect(res.packChanges).toHaveLength(1);
+        expect(res.packChanges[0]).toMatchObject({ itemId: 'item-9', change: 'became_pack', packSize: 12, singleItemId: 'item-1' });
+        expect(res.corrections.map((r) => r.itemId)).toEqual(['item-1']);
+        expect(t.alertKinds()).not.toContain('variant_missing');
+        expect(res.previewHash).toBe(await hashCorrections(res.corrections, res.packChanges));
+    });
+
+    it('scheduled run applies packs before candidates', async () => {
+        const t = setup({ cands: [cand(1)], rpc: packRpc([]) });
+        await runReconcile(t.deps, 'scheduled');
+        expect(t.callsTo('shopify_sync_packs').map((c) => c.args?.p_dry_run)).toEqual([false]);
+        const order = t.events.filter((e) => ['rpc:shopify_sync_packs', 'rpc:shopify_reconcile_candidates'].includes(e));
+        expect(order).toEqual(['rpc:shopify_sync_packs', 'rpc:shopify_reconcile_candidates']);
+    });
+
+    it('scheduled run continues without packs when the pack sync fails, and alerts', async () => {
+        const t = setup({ cands: [cand(1)], rpc: (fn) => { if (fn === 'shopify_sync_packs') throw new Error('boom'); } });
+        const res = await runReconcile(t.deps, 'scheduled');
+        expect(res.applied).toBe(1);
+        expect(t.inserts.find((i) => i.row.kind === 'reconcile_failed')?.row.detail).toMatchObject({ source: 'packs' });
+    });
+
+    it('preview propagates a pack sync failure', async () => {
+        const t = setup({ cands: [cand(1)], rpc: (fn) => { if (fn === 'shopify_sync_packs') throw new Error('boom'); } });
+        await expect(runReconcile(t.deps, 'preview')).rejects.toThrow('boom');
+    });
+
+    it('confirmed run dry-runs, checks the hash, then applies packs', async () => {
+        const mk = () => setup({ cands: [cand(1)], variants: [variant(1), bundle], rpc: packRpc([change()]), cfg: { ...baseConfig, syncPaused: true } });
+        const hash = (await runReconcile(mk().deps, 'preview')).previewHash!;
+        const t = mk();
+        const res = await runReconcile(t.deps, 'confirmed', { previewHash: hash });
+        expect(t.callsTo('shopify_sync_packs').map((c) => c.args?.p_dry_run)).toEqual([true, false]);
+        const order = t.events.filter((e) => ['rpc:shopify_sync_packs', 'rpc:shopify_reconcile_candidates', 'rpc:apply_shopify_inventory_level'].includes(e));
+        expect(order).toEqual(['rpc:shopify_sync_packs', 'rpc:shopify_reconcile_candidates', 'rpc:shopify_sync_packs', 'rpc:apply_shopify_inventory_level']);
+        expect(res.packChanges).toHaveLength(1);
+    });
+
+    it('a preview with different pack changes is out of date and the real pack run never happens', async () => {
+        const other = setup({ cands: [cand(1)], variants: [variant(1), bundle], rpc: packRpc([change({ change: 'size_changed' })]) });
+        const hash = (await runReconcile(other.deps, 'preview')).previewHash!;
+        const t = setup({ cands: [cand(1)], variants: [variant(1), bundle], rpc: packRpc([change()]), cfg: { ...baseConfig, syncPaused: true } });
+        await expect(runReconcile(t.deps, 'confirmed', { previewHash: hash })).rejects.toBeInstanceOf(PreviewOutOfDateError);
+        expect(t.callsTo('shopify_sync_packs').map((c) => c.args?.p_dry_run)).toEqual([true]);
+        expect(t.callsTo('apply_shopify_inventory_level')).toEqual([]);
+    });
+
+    it('unsupported packs raise pack_unsupported', async () => {
+        const t = setup({ cands: [cand(1)], rpc: packRpc([change({ change: 'unsupported', reason: 'single_not_synced' })]) });
+        await runReconcile(t.deps, 'scheduled');
+        const alerts = t.inserts.filter((i) => i.row.kind === 'pack_unsupported');
+        expect(alerts).toHaveLength(1);
+        expect(alerts[0].row.detail).toEqual({ total: 1, items: [{ sku: 'SKU-9', reason: 'single_not_synced' }] });
+        expect(t.callsTo('shopify_recent_alert_exists').length).toBeGreaterThan(0);
+    });
+
+    it('hashCorrections changes when pack changes differ', async () => {
+        const row = { itemId: 'item-1', ravenposQuantity: 1, shopifyAvailable: 5, expected: 5, missingInShopify: false, levelUpdatedAt: 'x' };
+        const a = await hashCorrections([row], [{ itemId: 'item-9', change: 'became_pack', packSize: 12 }]);
+        const b = await hashCorrections([row], [{ itemId: 'item-9', change: 'became_pack', packSize: 6 }]);
+        expect(a).not.toBe(b);
+        expect(await hashCorrections([row])).toBe(await hashCorrections([row], []));
+        expect(a).not.toBe(await hashCorrections([row]));
     });
 });

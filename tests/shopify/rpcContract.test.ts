@@ -73,7 +73,7 @@ function checkRpcCalls(source: string, fns: Map<string, Param[]>, label: string,
         const where = `${label}: rpc('${name}')`;
         const params = fns.get(name);
         if (!params) {
-            problems.push(`${where}: no such function in the 20261210 migrations`);
+            problems.push(`${where}: no such function in the 20261210 and 20261219 migrations`);
             continue;
         }
         const keys: string[] = [];
@@ -110,7 +110,7 @@ function tsFiles(dir: string): string[] {
 }
 
 const migrationFiles = readdirSync(MIGRATIONS)
-    .filter((n) => n.startsWith('20261210') && n.endsWith('.sql'))
+    .filter((n) => /^(20261210|20261219)/.test(n) && n.endsWith('.sql'))
     .sort()
     .map((n) => ({ name: n, sql: readFileSync(join(MIGRATIONS, n), 'utf8') }));
 const fns = parseFunctions(migrationFiles);
