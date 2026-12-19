@@ -5,7 +5,7 @@
 import { emailAlert, type AlertDeps } from './alerts.ts';
 import type { ShopifyClient } from './client.ts';
 import { buildLinkPreview, linkPreviewCsv, type LinkPreview, type RavenItem } from './matching.ts';
-import { ensureInventoryWebhook, PreviewOutOfDateError, runReconcile, type ReconcileDeps } from './reconcile.ts';
+import { bundlesFromVariants, ensureInventoryWebhook, PreviewOutOfDateError, runReconcile, type ReconcileDeps } from './reconcile.ts';
 import { ALYWILLOW_CONSIGNOR_ID, ShopifyScopeError, STORE_NAME_PATTERN, SyncDbError, normalizeStoreName, type ShopifyVariantRow, type SyncConfig, type SyncDb } from './types.ts';
 
 /** A failure the admin should see as is: `status` is the HTTP status (400 for bad input or a database message written for the admin). */
@@ -268,11 +268,11 @@ export async function previewHashOf(matched: LinkPreview['matched']): Promise<st
     return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-type ItemRow = { id: string; sku: string | null; name: string | null; quantity: number | null };
+type ItemRow = { id: string; sku: string | null; name: string | null; quantity: number | null; shopify_inventory_item_id: string | null };
 
 async function buildPreview(deps: AdminDeps, config: SyncConfig, shopify: ShopifyClient): Promise<LinkPreview> {
-    const rows = await deps.db.select<ItemRow>('items', { eq: { consignor_id: config.consignorId } }, 'id, sku, name, quantity');
-    const items: RavenItem[] = rows.map((r) => ({ id: r.id, sku: r.sku ?? '', name: r.name ?? '', quantity: Number(r.quantity ?? 0) }));
+    const rows = await deps.db.select<ItemRow>('items', { eq: { consignor_id: config.consignorId } }, 'id, sku, name, quantity, shopify_inventory_item_id');
+    const items: RavenItem[] = rows.map((r) => ({ id: r.id, sku: r.sku ?? '', name: r.name ?? '', quantity: Number(r.quantity ?? 0), shopifyInventoryItemId: r.shopify_inventory_item_id }));
     const variants = await shopify.listVariants(config.locationId);
     return buildLinkPreview(items, variants);
 }
@@ -367,7 +367,7 @@ async function dispatch(deps: AdminDeps, req: Parsed): Promise<unknown> {
         case 'status': {
             const status = await deps.getUserDb().rpc<unknown>('shopify_sync_status');
             if (status === null || status === undefined) throw new Error('shopify_sync_status returned nothing');
-            return status;
+            return withPacks(deps, status);
         }
         case 'reversal_preview':
             return reversalPreview(deps, req);
@@ -480,6 +480,46 @@ async function link(deps: AdminDeps, req: { batchId: string; previewHash: string
     return { linked };
 }
 
+type PackStatusRow = {
+    id: string;
+    sku: string | null;
+    name: string | null;
+    quantity: number | null;
+    shopify_tracked: boolean | null;
+    pack_of_item_id: string | null;
+    pack_size: number | null;
+    pack_unsupported_reason: string | null;
+};
+
+/** The status answer plus the Alywillow items that are packs (and the ones that cannot be), read from the pack columns of `items`. */
+async function withPacks(deps: AdminDeps, status: unknown): Promise<unknown> {
+    if (typeof status !== 'object' || status === null || Array.isArray(status)) return status;
+    // The whole consignor is read once (as the link preview does): the singles are among these rows.
+    const rows = await deps.db.select<PackStatusRow>(
+        'items',
+        { eq: { consignor_id: ALYWILLOW_CONSIGNOR_ID } },
+        'id, sku, name, quantity, shopify_tracked, pack_of_item_id, pack_size, pack_unsupported_reason',
+    );
+    const byId = new Map(rows.map((r) => [r.id, r]));
+    const packRows = rows.filter((r) => r.pack_of_item_id != null);
+    const packs = packRows.map((r) => {
+        const single = byId.get(r.pack_of_item_id as string);
+        return {
+            itemId: r.id,
+            sku: r.sku ?? '',
+            name: r.name ?? '',
+            packSize: Number(r.pack_size ?? 0),
+            singleSku: single?.sku ?? '',
+            singleTracked: single?.shopify_tracked ?? null,
+            quantity: Number(r.quantity ?? 0),
+        };
+    });
+    const unsupportedPacks = rows
+        .filter((r) => r.pack_unsupported_reason != null)
+        .map((r) => ({ itemId: r.id, sku: r.sku ?? '', reason: r.pack_unsupported_reason as string }));
+    return { ...status, packs, unsupportedPacks };
+}
+
 type Skip = { itemId: string; reason: string };
 
 /** Shopify holds a count for the item at the location, with the timestamp the database orders updates by. */
@@ -529,6 +569,22 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
         const byInventoryItem = new Map(variants.map((v) => [v.inventoryItemId, v]));
         let outOfTime = deps.now() - started >= ENABLE_BUDGET_MS;
 
+        // The singles that bundles in this batch draw from: RavenPOS items of this consignor linked to the component.
+        const componentIds = [...new Set(ready.flatMap((row) => {
+            const v = byInventoryItem.get(row.shopify_inventory_item_id as string);
+            return v?.isBundle && v.pack ? [v.pack.componentInventoryItemId] : [];
+        }))];
+        const singleByInventoryItem = new Map<string, Row>();
+        for (const ids of chunks(componentIds)) {
+            const rows = await deps.db.select<Row>(
+                'items',
+                { eq: { consignor_id: config.consignorId }, in: { shopify_inventory_item_id: ids } },
+                'id, shopify_inventory_item_id, sync_enabled',
+            );
+            for (const r of rows) if (r.shopify_inventory_item_id) singleByInventoryItem.set(r.shopify_inventory_item_id, r);
+        }
+        let packEnabled = false;
+
         if (!outOfTime) {
             // Whether Shopify tracks each item, recorded before any count is taken over: an item Shopify sells without
             // counting stays on the public pages even when its count is zero or below. If this fails, nothing is enabled
@@ -561,6 +617,38 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
                 skipped.push({ itemId: row.id, reason: 'missing_in_shopify' });
                 continue;
             }
+            if (v.isBundle) {
+                // A bundle has no count in Shopify: it starts at floor(single's count / pack size), and needs a synced single.
+                if (!v.pack) {
+                    skipped.push({ itemId: row.id, reason: 'pack_unsupported' });
+                    continue;
+                }
+                const single = singleByInventoryItem.get(v.pack.componentInventoryItemId);
+                if (!single || !(single.sync_enabled === true || enabled.includes(single.id))) {
+                    skipped.push({ itemId: row.id, reason: 'pack_single_not_synced' });
+                    continue;
+                }
+                const sv = byInventoryItem.get(v.pack.componentInventoryItemId);
+                if (!sv || !canEnable(sv)) {
+                    skipped.push({ itemId: row.id, reason: 'no_count' });
+                    continue;
+                }
+                try {
+                    const res = await deps.db.rpc<{ outcome?: string; sync_enabled?: boolean } | null>('enable_shopify_item_sync', {
+                        p_item_id: row.id,
+                        p_available: Math.floor(sv.available / v.pack.quantity),
+                        p_shopify_updated_at: sv.levelUpdatedAt,
+                    });
+                    if (res?.sync_enabled === true) {
+                        enabled.push(row.id);
+                        packEnabled = true;
+                    } else skipped.push({ itemId: row.id, reason: res?.outcome ?? 'not_enabled' });
+                } catch (e) {
+                    if (!isAdminMessage(e)) throw e;
+                    skipped.push({ itemId: row.id, reason: dbMessage(e) });
+                }
+                continue;
+            }
             // Tracked in Shopify or not, an item with a count is enabled; without a count (or its timestamp) it cannot be.
             if (!canEnable(v)) {
                 skipped.push({ itemId: row.id, reason: 'no_count' });
@@ -578,6 +666,10 @@ async function enableItems(deps: AdminDeps, itemIds: string[]) {
                 if (!isAdminMessage(e)) throw e;
                 skipped.push({ itemId: row.id, reason: dbMessage(e) });
             }
+        }
+        // Once, after every enable: brings the pack details of all bundles in line with Shopify.
+        if (packEnabled) {
+            await deps.db.rpc('shopify_sync_packs', { p_bundles: bundlesFromVariants(variants), p_dry_run: false });
         }
     }
     return { enabled, skipped, snapshotBatchId };

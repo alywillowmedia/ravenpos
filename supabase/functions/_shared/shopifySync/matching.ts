@@ -1,6 +1,13 @@
 import type { ShopifyVariantRow } from './types.ts';
 
-export type RavenItem = { id: string; sku: string; name: string; quantity: number };
+export type RavenItem = {
+    id: string;
+    sku: string;
+    name: string;
+    quantity: number;
+    /** The Shopify inventory item the RavenPOS item is already linked to, when known. Lets a pack find its single before linking. */
+    shopifyInventoryItemId?: string | null;
+};
 
 export type LinkPreview = {
     matched: { item: RavenItem; variant: ShopifyVariantRow }[];
@@ -15,6 +22,13 @@ export type LinkPreview = {
      * The field keeps its old name because the page and the function are deployed separately.
      */
     untracked: { item: RavenItem; variant: ShopifyVariantRow }[];
+    /**
+     * Shopify fixed bundles (variants Shopify says require components) matched to a RavenPOS item. They have no count of
+     * their own, so they never appear in `matched`, `untracked` or `shopifyOnly`. `packSize` is null when there is no
+     * valid single component; `single` is null when there is no pack, it has several components, or no RavenPOS item
+     * stands for the component.
+     */
+    packs: { item: RavenItem; variant: ShopifyVariantRow; single: RavenItem | null; packSize: number | null }[];
 };
 
 /** Trim + upper-case; '' for null. */
@@ -74,6 +88,10 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
 
     const matched: LinkPreview['matched'] = [];
     const untracked: LinkPreview['untracked'] = [];
+    const bundles: { item: RavenItem; variant: ShopifyVariantRow }[] = [];
+    // RavenPOS item for each Shopify inventory item: by an existing link, or by the pairing made below.
+    const itemByInventoryItem = new Map<string, RavenItem>();
+    for (const i of items) if (i.shopifyInventoryItemId) itemByInventoryItem.set(i.shopifyInventoryItemId, i);
     const ravenOnly: RavenItem[] = [];
     const shopifyOnly: ShopifyVariantRow[] = [];
     const duplicateBarcodes: LinkPreview['duplicateBarcodes'] = [];
@@ -92,6 +110,12 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
     };
     const pair = (item: RavenItem, variant: ShopifyVariantRow) => {
         consumed.add(item.id);
+        if (!itemByInventoryItem.has(variant.inventoryItemId)) itemByInventoryItem.set(variant.inventoryItemId, item);
+        // A fixed bundle has no count of its own.
+        if (variant.isBundle) {
+            bundles.push({ item, variant });
+            return;
+        }
         // No count at the location: nothing to take over and Shopify refuses changes there.
         if (variant.available == null) untracked.push({ item, variant });
         else matched.push({ item, variant });
@@ -140,12 +164,24 @@ export function buildLinkPreview(items: RavenItem[], variants: ShopifyVariantRow
     const pairOrder = (a: { item: RavenItem }, b: { item: RavenItem }) =>
         compare(normalizeCode(a.item.sku), normalizeCode(b.item.sku)) || compare(a.item.id, b.item.id);
 
+    const packs: LinkPreview['packs'] = bundles.sort(pairOrder).map(({ item, variant }) => {
+        const pack = variant.multiComponent ? null : variant.pack;
+        return {
+            item,
+            variant,
+            single: pack ? (itemByInventoryItem.get(pack.componentInventoryItemId) ?? null) : null,
+            packSize: pack ? pack.quantity : null,
+        };
+    });
+
     return {
         matched: matched.sort(pairOrder),
         ravenOnly: sortItems(ravenOnly),
-        shopifyOnly: sortVariants(shopifyOnly),
+        // A bundle with no RavenPOS match is left out entirely.
+        shopifyOnly: sortVariants(shopifyOnly.filter((v) => !v.isBundle)),
         duplicateBarcodes: duplicateBarcodes.sort((a, b) => compare(a.barcode, b.barcode)),
         untracked: untracked.sort(pairOrder),
+        packs,
     };
 }
 
@@ -184,5 +220,6 @@ export function linkPreviewCsv(p: LinkPreview): string {
         for (const v of d.variants) lines.push(csvLine('duplicate_barcode', d.item, v));
     }
     for (const u of p.untracked) lines.push(csvLine('untracked', u.item, u.variant));
+    for (const k of p.packs) lines.push(csvLine('pack', k.item, k.variant));
     return lines.join('\n');
 }

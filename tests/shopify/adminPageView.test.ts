@@ -280,7 +280,7 @@ describe('spreadsheet download', () => {
     it('builds the whole file from the preview, defusing a hostile name', () => {
         const item = { id: id(1), sku: '=cmd|x', name: '@evil "name"', quantity: 3 };
         const variant = { productId: '1', variantId: '2', inventoryItemId: '3', barcode: '+9', sku: 's', title: 't', tracked: true, available: 4, levelUpdatedAt: null, pack: null, multiComponent: false, isBundle: false };
-        const preview: LinkPreviewData = { matched: [{ item, variant }], ravenOnly: [item], shopifyOnly: [variant], duplicateBarcodes: [], untracked: [] };
+        const preview: LinkPreviewData = { matched: [{ item, variant }], ravenOnly: [item], shopifyOnly: [variant], duplicateBarcodes: [], untracked: [], packs: [] };
         const lines = linkPreviewCsv(preview).split('\n');
         expect(lines[0]).toBe('group,sku,barcode,name,ravenpos_count,shopify_count,shopify_name,matched_by');
         expect(lines).toHaveLength(4);
@@ -316,7 +316,7 @@ describe('spreadsheet download', () => {
     it('says which matches were made through the Shopify SKU and shows the Shopify name beside the RavenPOS one', () => {
         const item = { id: id(1), sku: '809581213010', name: 'Prabhuji Devi', quantity: 100 };
         const bySku = { productId: 'p', variantId: 'v1', inventoryItemId: 'i1', barcode: '  ', sku: '809581213010', title: 'Devi incense', tracked: true, available: 6, levelUpdatedAt: null, pack: null, multiComponent: false, isBundle: false };
-        const preview: LinkPreviewData = { matched: [{ item, variant: bySku }], ravenOnly: [item], shopifyOnly: [bySku], duplicateBarcodes: [], untracked: [] };
+        const preview: LinkPreviewData = { matched: [{ item, variant: bySku }], ravenOnly: [item], shopifyOnly: [bySku], duplicateBarcodes: [], untracked: [], packs: [] };
         expect(matchedBySku(bySku)).toBe(true);
         expect(matchedBySku({ ...bySku, barcode: 'X' })).toBe(false);
         expect(linkPreviewCounts(preview).matchedBySku).toBe(1);

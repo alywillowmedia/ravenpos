@@ -1022,6 +1022,102 @@ describe('pause and restore', () => {
     });
 });
 
+describe('packs', () => {
+    const linked = (n: number, over: Row = {}) => item(n, { shopify_inventory_item_id: `inv${n}`, ...over });
+    const hook = { id: 'w1', topic: 'INVENTORY_LEVELS_UPDATE', callbackUrl: CALLBACK };
+    const enableRpc = (fn: string) => (fn === 'enable_shopify_item_sync' ? { outcome: 'applied', sync_enabled: true } : undefined);
+    const bundle = (n: number, over: Partial<ShopifyVariantRow> = {}) =>
+        variant(n, { available: null, levelUpdatedAt: null, isBundle: true, pack: { componentInventoryItemId: 'inv1', quantity: 12 }, ...over });
+    const packSetup = (singleSynced: boolean, bundleOver: Partial<ShopifyVariantRow> = {}) =>
+        setup({
+            tables: { items: [linked(1, { sync_enabled: singleSynced }), linked(2)] },
+            variants: [variant(1, { available: 30, levelUpdatedAt: '2026-12-10T09:00:00Z' }), bundle(2, bundleOver)],
+            rpc: enableRpc,
+            webhooks: [hook],
+        });
+
+    it("enabling a pack uses the single's count", async () => {
+        const t = packSetup(true);
+        const res = (await run(t, 'enable_items', { itemIds: [id(2)] })) as { enabled: string[] };
+        expect(res.enabled).toEqual([id(2)]);
+        expect(t.calls('enable_shopify_item_sync')[0].args).toEqual({ p_item_id: id(2), p_available: 2, p_shopify_updated_at: '2026-12-10T09:00:00Z' });
+        const packs = t.calls('shopify_sync_packs');
+        expect(packs).toHaveLength(1);
+        expect(packs[0].args).toMatchObject({ p_dry_run: false });
+        expect(packs[0].args?.p_bundles).toEqual([{ inventory_item_id: 'inv2', component_inventory_item_id: 'inv1', pack_size: 12, multi_component: false }]);
+        expect(t.log.indexOf('db:rpc:shopify_sync_packs')).toBeGreaterThan(t.log.indexOf('db:rpc:enable_shopify_item_sync'));
+    });
+
+    it('floors a negative single count', async () => {
+        const t = setup({
+            tables: { items: [linked(1, { sync_enabled: true }), linked(2)] },
+            variants: [variant(1, { available: -1, levelUpdatedAt: '2026-12-10T09:00:00Z' }), bundle(2)],
+            rpc: enableRpc,
+            webhooks: [hook],
+        });
+        await run(t, 'enable_items', { itemIds: [id(2)] });
+        expect(t.calls('enable_shopify_item_sync')[0].args?.p_available).toBe(-1);
+    });
+
+    it('enabling a pack whose single is not synced is skipped', async () => {
+        const t = packSetup(false);
+        const res = (await run(t, 'enable_items', { itemIds: [id(2)] })) as { skipped: { itemId: string; reason: string }[] };
+        expect(res.skipped).toEqual([{ itemId: id(2), reason: 'pack_single_not_synced' }]);
+        expect(t.calls('enable_shopify_item_sync')).toEqual([]);
+        expect(t.calls('shopify_sync_packs')).toEqual([]);
+    });
+
+    it('a multi-component or malformed bundle is skipped as pack_unsupported', async () => {
+        for (const over of [{ pack: null, multiComponent: true }, { pack: null }]) {
+            const t = packSetup(true, over);
+            const res = (await run(t, 'enable_items', { itemIds: [id(2)] })) as { skipped: { reason: string }[] };
+            expect(res.skipped.map((s) => s.reason)).toEqual(['pack_unsupported']);
+            expect(t.calls('enable_shopify_item_sync')).toEqual([]);
+        }
+    });
+
+    it('shopify_sync_packs runs once for several packs', async () => {
+        const t = setup({
+            tables: { items: [linked(1, { sync_enabled: true }), linked(2), linked(3)] },
+            variants: [variant(1, { available: 30, levelUpdatedAt: '2026-12-10T09:00:00Z' }), bundle(2), bundle(3)],
+            rpc: enableRpc,
+            webhooks: [hook],
+        });
+        await run(t, 'enable_items', { itemIds: [id(2), id(3)] });
+        expect(t.calls('enable_shopify_item_sync')).toHaveLength(2);
+        expect(t.calls('shopify_sync_packs')).toHaveLength(1);
+    });
+
+    it('resume_preview returns packChanges', async () => {
+        const row = { item_id: id(2), sku: 'SKU2', name: 'Set', change: 'became_pack', old_quantity: 4, new_quantity: 2, pack_size: 12, single_item_id: id(1), voided_rows: 0, reason: null };
+        const t = setup({
+            variants: [variant(1), bundle(2)],
+            rpc: (fn) => (fn === 'shopify_reconcile_candidates' ? [] : fn === 'shopify_sync_packs' ? [row] : undefined),
+        });
+        const res = (await run(t, 'resume_preview')) as { packChanges: { itemId: string; change: string }[] };
+        expect(res.packChanges).toMatchObject([{ itemId: id(2), change: 'became_pack' }]);
+    });
+
+    it('status adds packs and unsupported packs from items', async () => {
+        const t = setup({
+            tables: {
+                items: [
+                    item(1, { shopify_tracked: true }),
+                    item(2, { quantity: 2, pack_of_item_id: id(1), pack_size: 12, pack_unsupported_reason: null }),
+                    item(3, { pack_unsupported_reason: 'multi_component' }),
+                    item(4, { consignor_id: id(555), pack_of_item_id: id(1), pack_size: 2 }),
+                ],
+            },
+            rpc: (fn) => (fn === 'shopify_sync_status' ? { linked: 3 } : undefined),
+        });
+        expect(await run(t, 'status')).toEqual({
+            linked: 3,
+            packs: [{ itemId: id(2), sku: 'SKU2', name: 'Item 2', packSize: 12, singleSku: 'SKU1', singleTracked: true, quantity: 2 }],
+            unsupportedPacks: [{ itemId: id(3), sku: 'SKU3', reason: 'multi_component' }],
+        });
+    });
+});
+
 describe('resume, status and outbox repair', () => {
     it('resume_preview runs reconcile in preview mode and returns its result', async () => {
         const t = setup({
@@ -1079,8 +1175,8 @@ describe('resume, status and outbox repair', () => {
     it('status asks as the calling admin (the RPC checks is_admin) and returns the result, stranded count included', async () => {
         const status = { linked: 3, enabled: 1, stranded: 2 };
         const t = setup({ rpc: (fn) => (fn === 'shopify_sync_status' ? status : undefined) });
-        expect(await run(t, 'status')).toBe(status);
-        expect(t.log).toEqual(['userDb:rpc:shopify_sync_status']);
+        expect(await run(t, 'status')).toMatchObject(status);
+        expect(t.log[0]).toBe('userDb:rpc:shopify_sync_status');
         expect(t.getUserDb).toHaveBeenCalledTimes(1);
     });
 

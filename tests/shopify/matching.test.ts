@@ -399,7 +399,47 @@ describe('a missing available count (undefined, not only null) is treated as no 
     });
 
     it('the CSV leaves shopify_available empty instead of writing "undefined"', () => {
-        const p = { matched: [{ item: item('1', 'A'), variant: missing() }], ravenOnly: [], shopifyOnly: [], duplicateBarcodes: [], untracked: [] };
+        const p = { matched: [{ item: item('1', 'A'), variant: missing() }], ravenOnly: [], shopifyOnly: [], duplicateBarcodes: [], untracked: [], packs: [] };
         expect(linkPreviewCsv(p).split('\n')[1]).toBe('matched,A,A,Item 1,3,');
+    });
+});
+
+describe('packs (Shopify fixed bundles)', () => {
+    const single = item('S', 'ALY-BAR');
+    const singleVariant = variant('s', 'ALY-BAR', { inventoryItemId: 'S-inv' });
+    const bundle = (id: string, barcode: string | null, over: Partial<ShopifyVariantRow> = {}) =>
+        variant(id, barcode, { available: null, isBundle: true, pack: { componentInventoryItemId: 'S-inv', quantity: 12 }, ...over });
+
+    it('bundle parents are listed as packs', () => {
+        const p = buildLinkPreview([single, item('P', 'ALY-SET12')], [singleVariant, bundle('p', 'ALY-SET12')]);
+        expect(p.packs).toHaveLength(1);
+        expect(p.packs[0]).toMatchObject({ item: { id: 'P' }, single: { id: 'S' }, packSize: 12 });
+        expect(p.untracked).toEqual([]);
+        expect(p.matched.map((m) => m.item.id)).toEqual(['S']);
+        expect(p.shopifyOnly).toEqual([]);
+    });
+
+    it('the single is found through an existing link too', () => {
+        const linkedSingle = item('S', 'OTHER', { shopifyInventoryItemId: 'S-inv' });
+        const p = buildLinkPreview([linkedSingle, item('P', 'ALY-SET12')], [bundle('p', 'ALY-SET12')]);
+        expect(p.packs[0].single?.id).toBe('S');
+    });
+
+    it('a pack with no matching single, a multi-component bundle and a malformed one have null single / size', () => {
+        const p = buildLinkPreview(
+            [item('P', 'A'), item('M', 'B'), item('X', 'C')],
+            [bundle('p', 'A'), bundle('m', 'B', { pack: null, multiComponent: true }), bundle('x', 'C', { pack: null })],
+        );
+        expect(p.packs.map((k) => [k.item.id, k.single, k.packSize])).toEqual([['P', null, 12], ['M', null, null], ['X', null, null]]);
+    });
+
+    it('a bundle with no RavenPOS match is left out entirely', () => {
+        const p = buildLinkPreview([], [bundle('p', 'ALY-SET12'), bundle('q', null)]);
+        expect(p).toMatchObject({ packs: [], shopifyOnly: [], untracked: [], matched: [] });
+    });
+
+    it('csv rows for packs have status pack', () => {
+        const p = buildLinkPreview([single, item('P', 'ALY-SET12')], [singleVariant, bundle('p', 'ALY-SET12')]);
+        expect(linkPreviewCsv(p).split('\n')).toContain('pack,ALY-SET12,ALY-SET12,Item P,3,');
     });
 });

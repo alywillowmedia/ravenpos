@@ -62,7 +62,12 @@ export const ADMIN_ACTION_NAMES = [
 export type ShopifyVariant = ShopifyVariantRow;
 export type LinkPreviewData = LinkPreview;
 export type PreviewItem = LinkPreview['ravenOnly'][number];
-export type SkipReason = 'wrong_vendor' | 'not_linked' | 'untracked' | 'no_count' | 'already_enabled' | 'missing_in_shopify' | 'not_attempted';
+export type SkipReason = 'wrong_vendor' | 'not_linked' | 'untracked' | 'no_count' | 'already_enabled' | 'missing_in_shopify' | 'not_attempted' | 'pack_single_not_synced' | 'pack_unsupported';
+/** The packs part of the `status` answer (the rest of the answer is the database's own). */
+export type PackStatus = {
+    packs: { itemId: string; sku: string; name: string; packSize: number; singleSku: string; singleTracked: boolean | null; quantity: number }[];
+    unsupportedPacks: { itemId: string; sku: string; reason: string }[];
+};
 export type ReconcileRowData = ReconcileRow;
 export type ResumeResult = ReconcileResult;
 export type ReversalRow = ReversalPreviewRow;
