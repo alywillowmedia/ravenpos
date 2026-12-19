@@ -57,6 +57,8 @@ const variant = (n: number, over: Partial<ShopifyVariantRow> = {}): ShopifyVaria
     tracked: true,
     available: 5,
     levelUpdatedAt: '2026-12-10T11:00:00Z',
+    pack: null,
+    multiComponent: false,
     ...over,
 });
 

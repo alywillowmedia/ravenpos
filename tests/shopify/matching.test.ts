@@ -24,6 +24,8 @@ const variant = (id: string, barcode: string | null, over: Partial<ShopifyVarian
     tracked: true,
     available: 5,
     levelUpdatedAt: null,
+    pack: null,
+    multiComponent: false,
     ...over,
 });
 

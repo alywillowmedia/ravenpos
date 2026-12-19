@@ -66,6 +66,10 @@ const DOCUMENTS: Readonly<Record<AllowedOperation, string>> = {
       sku
       displayName
       product { id }
+      requiresComponents
+      productVariantComponents(first: 2) {
+        nodes { quantity productVariant { inventoryItem { id } } }
+      }
       inventoryItem {
         id
         tracked
@@ -359,6 +363,9 @@ export function createShopifyClient(deps: ShopifyClientDeps): ShopifyClient {
             return paginate('Variants', { locationId: toGid('Location', locationId) }, 'productVariants', (v: Json): ShopifyVariantRow => {
                 const level = v.inventoryItem?.inventoryLevel;
                 const qty = level?.quantities?.[0]?.quantity;
+                const components: Json[] = v.requiresComponents === true ? (v.productVariantComponents?.nodes ?? []) : [];
+                const only = components.length === 1 ? components[0] : null;
+                const componentGid = only?.productVariant?.inventoryItem?.id;
                 return {
                     productId: fromGid(v.product.id),
                     variantId: fromGid(v.id),
@@ -369,6 +376,10 @@ export function createShopifyClient(deps: ShopifyClientDeps): ShopifyClient {
                     tracked: v.inventoryItem.tracked === true,
                     available: typeof qty === 'number' ? qty : null,
                     levelUpdatedAt: level?.updatedAt ?? null,
+                    pack: only && typeof componentGid === 'string' && typeof only.quantity === 'number'
+                        ? { componentInventoryItemId: fromGid(componentGid), quantity: only.quantity }
+                        : null,
+                    multiComponent: components.length > 1,
                 };
             });
         },

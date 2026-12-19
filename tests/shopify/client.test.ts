@@ -277,8 +277,8 @@ describe('listVariants', () => {
         ]);
         const rows = await h.client.listVariants('456');
         expect(rows).toEqual([
-            { productId: '10', variantId: '1', inventoryItemId: '100', barcode: 'BC1', sku: 'SKU1', title: 'Item 1', tracked: true, available: 1, levelUpdatedAt: '2026-12-01T00:00:00Z' },
-            { productId: '20', variantId: '2', inventoryItemId: '200', barcode: null, sku: null, title: 'Item 2', tracked: false, available: null, levelUpdatedAt: null },
+            { productId: '10', variantId: '1', inventoryItemId: '100', barcode: 'BC1', sku: 'SKU1', title: 'Item 1', tracked: true, available: 1, levelUpdatedAt: '2026-12-01T00:00:00Z', pack: null, multiComponent: false },
+            { productId: '20', variantId: '2', inventoryItemId: '200', barcode: null, sku: null, title: 'Item 2', tracked: false, available: null, levelUpdatedAt: null, pack: null, multiComponent: false },
         ]);
         const gql = h.gqlCalls();
         expect(gql).toHaveLength(2);
@@ -286,6 +286,30 @@ describe('listVariants', () => {
         const second = JSON.parse(String(gql[1].init.body));
         expect(first.variables).toMatchObject({ first: 100, after: null, locationId: 'gid://shopify/Location/456' });
         expect(second.variables.after).toBe('CUR1');
+    });
+
+    const bundle = (n: number, nodes: unknown[]) => variant(n, { requiresComponents: true, productVariantComponents: { nodes } });
+    const comp = (q: number, id: number) => ({ quantity: q, productVariant: { inventoryItem: { id: `gid://shopify/InventoryItem/${id}` } } });
+
+    it('listVariants maps a single-component bundle to pack', async () => {
+        const h = harness([json({ data: { productVariants: { nodes: [bundle(1, [comp(12, 77)])], pageInfo: { hasNextPage: false, endCursor: null } } } })]);
+        const [row] = await h.client.listVariants('456');
+        expect(row.pack).toEqual({ componentInventoryItemId: '77', quantity: 12 });
+        expect(row.multiComponent).toBe(false);
+    });
+
+    it('listVariants flags multi-component bundles', async () => {
+        const h = harness([json({ data: { productVariants: { nodes: [bundle(1, [comp(2, 77), comp(1, 78)])], pageInfo: { hasNextPage: false, endCursor: null } } } })]);
+        const [row] = await h.client.listVariants('456');
+        expect(row.pack).toBeNull();
+        expect(row.multiComponent).toBe(true);
+    });
+
+    it('listVariants leaves ordinary variants alone', async () => {
+        const h = harness([json({ data: { productVariants: { nodes: [variant(1, { requiresComponents: false })], pageInfo: { hasNextPage: false, endCursor: null } } } })]);
+        const [row] = await h.client.listVariants('456');
+        expect(row.pack).toBeNull();
+        expect(row.multiComponent).toBe(false);
     });
 });
 

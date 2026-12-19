@@ -42,6 +42,8 @@ export type ShopifyVariantRow = {
     tracked: boolean;
     available: number | null;
     levelUpdatedAt: string | null;
+    pack: { componentInventoryItemId: string; quantity: number } | null;
+    multiComponent: boolean;
 };
 
 export type InventoryLevel = { available: number; updatedAt: string };
