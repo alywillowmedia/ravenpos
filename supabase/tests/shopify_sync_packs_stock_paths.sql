@@ -64,6 +64,8 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'item_s'), 18, 'S went 
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_p1'), 1, 'P1 shows floor(18/12)');
 SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'item_s' AND delta = -12), 1, 'one outbox row on S of -12');
 SELECT is((SELECT count(*)::int FROM public.shopify_outbox), 1, 'nothing else queued');
+SELECT is((SELECT reason FROM public.shopify_outbox WHERE item_id = :'item_s' AND delta = -12), 'sale', 'the sale row carries reason sale');
+SELECT is(current_setting('ravenpos.quantity_reason', true), '', 'reason setting cleared after the sale');
 SELECT is((SELECT count(*)::int FROM public.sale_items WHERE item_id = :'item_p1' AND quantity = 1), 1, 'sale line stays on P1 with quantity 1');
 
 -- One cart with S x1 and P1 x1: S 30 -> 17, one row of -13, no error.
@@ -124,6 +126,7 @@ SELECT is(public.adjust_synced_item_quantity(:'item_p1'::uuid, 1, 'refund_restoc
   '{"quantity": 3, "replayed": false}'::jsonb, 'refund of one P1 returns the pack count floor(42/12)');
 RESET ROLE;
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_s'), 42, 'S went up by 12');
+SELECT is((SELECT reason FROM public.shopify_outbox WHERE request_id = :'req1'::uuid), 'refund_restock', 'an adjust keeps its own reason, not sale');
 SELECT is((SELECT count(*)::int FROM public.shopify_outbox
            WHERE item_id = :'item_s' AND delta = 12 AND request_id = :'req1'::uuid), 1, 'outbox row on S with delta 12 and the request id');
 SELECT is((SELECT count(*)::int FROM public.shopify_outbox), 1, 'one row only');

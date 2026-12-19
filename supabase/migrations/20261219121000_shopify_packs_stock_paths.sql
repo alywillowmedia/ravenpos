@@ -248,6 +248,8 @@ BEGIN
   ORDER BY locked.id
   FOR UPDATE;
 
+  PERFORM set_config('ravenpos.quantity_reason', 'sale', true);
+
   WITH sale_item_quantities AS (
     SELECT
       NULLIF(item_payload->>'item_id', '')::UUID AS item_id,
@@ -277,6 +279,8 @@ BEGIN
     (SELECT COUNT(*) FROM existing_sale_item_quantities),
     (SELECT COUNT(*) FROM updated_items)
   INTO expected_inventory_item_count, decremented_inventory_item_count;
+
+  PERFORM set_config('ravenpos.quantity_reason', '', true);
 
   IF decremented_inventory_item_count <> expected_inventory_item_count THEN
     RAISE EXCEPTION 'Insufficient inventory for one or more POS sale items.'
