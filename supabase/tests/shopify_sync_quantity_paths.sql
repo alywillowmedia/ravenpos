@@ -149,7 +149,7 @@ SELECT lives_ok(
 RESET ROLE;
 SELECT is((SELECT COUNT(*)::int FROM public.shopify_outbox), 1, 'sale queued one outbox row');
 SELECT is((SELECT delta FROM public.shopify_outbox), -1, 'sale delta is -1');
-SELECT is((SELECT reason FROM public.shopify_outbox), NULL, 'sale-created row has no reason');
+SELECT is((SELECT reason FROM public.shopify_outbox), 'sale', 'sale-created row carries reason sale');
 
 -- NULL quantity on a synced item: no raise, delta counts NULL as 0.
 DELETE FROM public.shopify_outbox;
