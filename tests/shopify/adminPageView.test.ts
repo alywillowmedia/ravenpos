@@ -520,3 +520,10 @@ describe('server messages in the page vocabulary', () => {
         expect(plainServerText('Preview is out of date \u2014 preview again')).toBe('Preview is out of date \u2014 preview again');
     });
 });
+
+describe('pack alert words', () => {
+    it('has words for the pack_unsupported alert kind', async () => {
+        const { PACK_ALERT_WORDS } = await import('../../src/lib/packs');
+        expect(PACK_ALERT_WORDS.pack_unsupported).toBe('A Shopify bundle could not be set up as a pack');
+    });
+});

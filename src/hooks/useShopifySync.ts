@@ -6,6 +6,7 @@ import {
     type AdminAction,
     type AdminActionParams,
     type AdminActionResult,
+    type PackStatus,
     type RunResult,
 } from '../lib/shopifySyncAdmin';
 import {
@@ -30,6 +31,7 @@ import {
     type StrandedRow,
 } from '../lib/shopifySyncQueries';
 import { parseStatus, type SyncStatus } from '../lib/shopifySyncView';
+import { parsePackStatus } from '../lib/packs';
 
 export type { AdminAction, AdminActionParams, AdminActionResult, RunResult } from '../lib/shopifySyncAdmin';
 export type { ActivityRow, AlertRow, LinkedItem, QueueRow, SnapshotBatch, StrandedRow } from '../lib/shopifySyncQueries';
@@ -39,6 +41,7 @@ export const BUSY_MESSAGE = 'Another action is still running. Wait for it to fin
 
 type Loaded = {
     status: SyncStatus | null;
+    packStatus: PackStatus;
     alerts: AlertRow[];
     outbox: QueueRow[];
     stranded: StrandedRow[];
@@ -48,12 +51,19 @@ type Loaded = {
     linkedItemsCapped: boolean;
 };
 
-const EMPTY: Loaded = { status: null, alerts: [], outbox: [], stranded: [], log: [], snapshots: [], linkedItems: [], linkedItemsCapped: false };
+const EMPTY: Loaded = { status: null, packStatus: { packs: [], unsupportedPacks: [] }, alerts: [], outbox: [], stranded: [], log: [], snapshots: [], linkedItems: [], linkedItemsCapped: false };
 
 async function loadStatus(): Promise<SyncStatus | null> {
     const { data, error } = await supabase.rpc('shopify_sync_status');
     if (error) throw new Error(error.message);
     return parseStatus(data);
+}
+
+/** The packs list comes from the admin function's `status` answer (the database function does not know about packs). A failure leaves the list empty. */
+async function loadPackStatus(): Promise<PackStatus> {
+    const { data, error } = await supabase.functions.invoke(ADMIN_FUNCTION_NAME, { body: { action: 'status' } });
+    if (error) throw new Error(error.message);
+    return parsePackStatus(data);
 }
 
 async function loadAlerts(): Promise<AlertRow[]> {
@@ -149,12 +159,14 @@ export function useShopifySync() {
     const refresh = useCallback(async () => {
         const mine = ++latestRefresh.current;
         // Each part is read on its own, so a failing table does not hide the rest.
-        const parts = await Promise.allSettled([loadStatus(), loadAlerts(), loadQueue(), loadStranded(), loadActivity(), loadSnapshots(), loadLinkedItems()]);
+        const parts = await Promise.allSettled([loadStatus(), loadAlerts(), loadQueue(), loadStranded(), loadActivity(), loadSnapshots(), loadLinkedItems(), loadPackStatus()]);
         // A newer refresh has started since this one did: its answer is the fresher one, so this one is dropped.
         if (!mounted.current || mine !== latestRefresh.current) return;
-        const failed = parts.filter((p): p is PromiseRejectedResult => p.status === 'rejected');
+        // The packs list is optional: an older deployed function may not answer it, and that must not raise the page error.
+        const failed = parts.slice(0, 7).filter((p): p is PromiseRejectedResult => p.status === 'rejected');
         setLoaded((prev) => ({
             status: parts[0].status === 'fulfilled' ? parts[0].value : prev.status,
+            packStatus: parts[7].status === 'fulfilled' ? parts[7].value : prev.packStatus,
             alerts: parts[1].status === 'fulfilled' ? parts[1].value : prev.alerts,
             outbox: parts[2].status === 'fulfilled' ? parts[2].value : prev.outbox,
             stranded: parts[3].status === 'fulfilled' ? parts[3].value : prev.stranded,
@@ -197,6 +209,7 @@ export function useShopifySync() {
 
     return {
         status: loaded.status,
+        packStatus: loaded.packStatus,
         alerts: loaded.alerts,
         outbox: loaded.outbox,
         stranded: loaded.stranded,

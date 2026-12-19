@@ -1,3 +1,4 @@
+import { sumStock } from '../lib/packs';
 import { useState, useEffect, type ReactNode } from 'react';
 import { useParams, useNavigate, useLocation, Link } from 'react-router-dom';
 import { Header } from '../components/layout/Header';
@@ -384,11 +385,8 @@ export function ConsignorDetail() {
         },
     ];
 
-    const totalValue = items.reduce(
-        (sum, item) => sum + Number(item.price) * item.quantity,
-        0
-    );
-    const totalUnits = items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+    // Packs are left out: their units are their single's, already counted on the single.
+    const { value: totalValue, units: totalUnits } = sumStock(items);
 
     const monthlyRent = Number(consignor.monthly_booth_rent) || 0;
     const currentYear = new Date().getFullYear();

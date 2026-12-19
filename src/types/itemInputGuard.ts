@@ -16,3 +16,7 @@ export const noAvailable: Partial<ItemInput> = { shopify_available: 1 };
 export const noLevelUpdatedAt: Partial<ItemInput> = { shopify_level_updated_at: 'x' };
 // @ts-expect-error shopify_tracked is written only by the sync
 export const noTracked: Partial<ItemInput> = { shopify_tracked: false };
+// @ts-expect-error pack_of_item_id is written only by the sync
+export const noPackOf: Partial<ItemInput> = { pack_of_item_id: 'x' };
+// @ts-expect-error pack_size is written only by the sync
+export const noPackSize: Partial<ItemInput> = { pack_size: 12 };

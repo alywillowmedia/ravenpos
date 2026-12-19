@@ -2,7 +2,8 @@ import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import { ACKNOWLEDGE_MAX_IDS, buildAcknowledgeParams } from '../../../lib/shopifySyncAdmin';
-import { alertDetailLines, alertKindText, formatWhen } from '../../../lib/shopifySyncView';
+import { alertDetailLines, formatWhen } from '../../../lib/shopifySyncView';
+import { packAwareAlertText } from '../../../lib/packs';
 import { ActionError, Section } from './shared';
 import { useSectionAction } from './sectionHelpers';
 
@@ -36,7 +37,7 @@ export function AlertsSection({ sync }: { sync: ShopifySync }) {
                         <li key={alert.id} className="flex flex-col gap-2 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-start sm:justify-between">
                             <div className="min-w-0">
                                 <div className="flex flex-wrap items-center gap-2">
-                                    <Badge variant="warning">{alertKindText(alert.kind)}</Badge>
+                                    <Badge variant="warning">{packAwareAlertText(alert.kind)}</Badge>
                                     <span className="text-xs text-[var(--color-muted)]">{formatWhen(alert.created_at)}</span>
                                 </div>
                                 {alertDetailLines(alert.detail).map((line) => (

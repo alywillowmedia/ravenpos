@@ -48,10 +48,14 @@ export function LinkStage({ sync, preview, onStale }: { sync: ShopifySync; previ
     const [asking, setAsking] = useState(false);
     const latest = latestSetupSnapshot(sync.snapshots);
     const matched = preview?.preview.matched.length ?? 0;
+    const [linkedPacks, setLinkedPacks] = useState(0);
 
     const link = async () => {
         const { data, error } = await act.run('link', () => buildLinkParams(latest?.batchId ?? null, preview?.previewHash ?? null));
-        if (data) setAsking(false);
+        if (data) {
+            setAsking(false);
+            setLinkedPacks(data.linkedPacks ?? 0);
+        }
         // The server compares the preview with what Shopify holds now: a refusal means the owner has to look again.
         if (error && /out of date/i.test(error)) {
             setAsking(false);
@@ -70,6 +74,7 @@ export function LinkStage({ sync, preview, onStale }: { sync: ShopifySync; previ
                 </Button>
             </div>
             {preview && matched === 0 && <p className="mt-2 text-sm text-[var(--color-muted)]">There are no matched items to link.</p>}
+            {linkedPacks > 0 && <Notice tone="success">{linkedPacks} {linkedPacks === 1 ? 'pack was' : 'packs were'} linked too. A pack counts from its single, so turn sync on for the single first.</Notice>}
             <ActionError message={asking ? null : act.error} />
 
             <ConfirmDialog

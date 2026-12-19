@@ -3,6 +3,7 @@ import { Button } from '../../ui/Button';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { buildLinkPreviewParams, type AdminActionResult } from '../../../lib/shopifySyncAdmin';
 import { linkPreviewCsv, linkPreviewCounts, matchedBySku, matchedHelp } from '../../../lib/shopifySyncView';
+import { packLinkText, previewPacks } from '../../../lib/packs';
 import { ActionError } from './shared';
 import { useSectionAction } from './sectionHelpers';
 
@@ -53,6 +54,8 @@ export function PreviewStage({ sync, preview, onPreview }: { sync: ShopifySync; 
 
     const p = preview?.preview;
     const counts = p ? linkPreviewCounts(p) : null;
+    // An older deployed function does not send packs.
+    const packList = p ? previewPacks(p) : [];
 
     return (
         <div>
@@ -108,6 +111,11 @@ export function PreviewStage({ sync, preview, onPreview }: { sync: ShopifySync; 
                             <li key={u.item.id}>
                                 {u.item.name} ({u.item.sku})
                             </li>
+                        ))}
+                    </Group>
+                    <Group title="Packs" count={packList.length} help="Shopify bundles that count from a single item">
+                        {packList.slice(0, SHOWN).map((k) => (
+                            <li key={k.item.id}>{packLinkText(k)}</li>
                         ))}
                     </Group>
                 </div>

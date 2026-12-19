@@ -82,6 +82,9 @@ export interface Item {
     shopify_level_updated_at: string | null;
     /** Shopify's "Track quantity" switch for the linked product, as the sync last read it. Null or absent when not linked. */
     shopify_tracked?: boolean | null;
+    /** Read-only: set by the sync when this item is a Shopify bundle of `pack_size` units of another item. A pack has no count of its own. */
+    pack_of_item_id?: string | null;
+    pack_size?: number | null;
     last_sync_source: string | null;
     last_synced_at: string | null;
     is_custom_sale_item?: boolean;
@@ -396,6 +399,8 @@ export type ItemInput = Omit<
     | 'shopify_available'
     | 'shopify_level_updated_at'
     | 'shopify_tracked'
+    | 'pack_of_item_id'
+    | 'pack_size'
 >;
 
 // Cart types for POS

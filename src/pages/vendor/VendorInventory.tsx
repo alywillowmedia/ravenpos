@@ -1,3 +1,4 @@
+import { sumStock } from '../../lib/packs';
 import { useState } from 'react';
 import { Header } from '../../components/layout/Header';
 import { Button } from '../../components/ui/Button';
@@ -199,8 +200,8 @@ export function VendorInventory() {
     ];
 
     const totalItems = items.length;
-    const totalQuantity = items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
-    const totalValue = items.reduce((sum, item) => sum + (Number(item.price) * Number(item.quantity || 0)), 0);
+    // Packs are left out: their units are their single's, already counted on the single.
+    const { value: totalValue, units: totalQuantity } = sumStock(items);
 
     return (
         <div className="animate-fadeIn space-y-6">

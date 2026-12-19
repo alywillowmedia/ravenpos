@@ -3,7 +3,8 @@ import { Button } from '../../ui/Button';
 import { Input } from '../../ui/Input';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
 import { PILOT_SIZE, buildEnableItemsParams, nextEnableBatch, type AdminActionResult } from '../../../lib/shopifySyncAdmin';
-import { continueEnablingLabel, formatWhen, skipReasonText } from '../../../lib/shopifySyncView';
+import { continueEnablingLabel, formatWhen } from '../../../lib/shopifySyncView';
+import { packAwareSkipText } from '../../../lib/packs';
 import { ActionError, ConfirmDialog, Notice } from './shared';
 import { itemLabel, scrollToResume, useSectionAction } from './sectionHelpers';
 
@@ -143,7 +144,7 @@ export function EnableOutcomePanel({ sync, outcome, onOutcome }: { sync: Shopify
                     <ul className="mt-1 max-h-48 space-y-1 overflow-y-auto text-sm text-[var(--color-muted)]">
                         {result.skipped.map((s) => (
                             <li key={s.itemId}>
-                                {labels.get(s.itemId) ?? s.itemId}: {skipReasonText(s.reason)}
+                                {labels.get(s.itemId) ?? s.itemId}: {packAwareSkipText(s.reason)}
                             </li>
                         ))}
                     </ul>

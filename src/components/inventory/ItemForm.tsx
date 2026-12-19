@@ -6,6 +6,7 @@ import { ImageUpload } from '../ui/ImageUpload';
 import type { Consignor, Item , ItemInput } from '../../types';
 import { PRODUCT_TITLE_MAX_LENGTH, limitProductTitle } from '../../lib/inventoryLimits';
 import { buildItemSubmission, isSyncedItem, nextAdjustInput, parseAdjustInput, type QuantityAdjustment } from '../../lib/syncedQuantity';
+import { usePackSingleName } from '../../hooks/usePackSingleName';
 import { SyncedQuantityFields } from './SyncedQuantityFields';
 
 interface ItemFormProps {
@@ -45,6 +46,7 @@ export function ItemForm({
     const [error, setError] = useState<string | null>(null);
     // Items synced with Shopify take the count as a relative "Adjust by", never an absolute value.
     const isSynced = item ? isSyncedItem(item) : false;
+    const singleName = usePackSingleName(item);
     const [adjustBy, setAdjustBy] = useState('0');
     // The count change sent but not yet confirmed, with its request id: a retry of the same amount reuses it,
     // so it can never be applied twice. Cleared once a save goes through.
@@ -209,6 +211,8 @@ export function ItemForm({
                         {isSynced && item ? (
                             <SyncedQuantityFields
                                 quantity={item.quantity}
+                                packSize={item.pack_of_item_id && item.pack_size && singleName ? item.pack_size : undefined}
+                                singleName={item.pack_of_item_id && item.pack_size && singleName ? singleName : undefined}
                                 adjustBy={adjustBy}
                                 onAdjustByChange={setAdjustBy}
                             />

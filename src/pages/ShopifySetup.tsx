@@ -3,6 +3,7 @@ import { Button } from '../components/ui/Button';
 import { LoadingSpinner } from '../components/ui/LoadingSpinner';
 import { ActivitySection } from '../components/integrations/shopify/ActivitySection';
 import { AlertsSection } from '../components/integrations/shopify/AlertsSection';
+import { PacksSection } from '../components/integrations/shopify/PacksSection';
 import { QueueSection } from '../components/integrations/shopify/QueueSection';
 import { ResumeSection } from '../components/integrations/shopify/ResumeSection';
 import { RolloutSection } from '../components/integrations/shopify/RolloutSection';
@@ -45,6 +46,7 @@ export function ShopifySetup() {
                         </p>
                     )}
                     <StatusSection sync={sync} />
+                    <PacksSection sync={sync} />
                     <AlertsSection sync={sync} />
                     <RolloutSection sync={sync} />
                     <QueueSection sync={sync} />

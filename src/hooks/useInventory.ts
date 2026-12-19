@@ -1,3 +1,4 @@
+import { countsTowardStock } from '../lib/packs';
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../lib/supabase';
 import type { Item, ItemInput } from '../types';
@@ -55,6 +56,7 @@ interface InventorySummary {
 interface InventorySummaryRow {
     quantity: number | null;
     price: number | null;
+    pack_of_item_id?: string | null;
 }
 
 function isLabelsPerfDebugEnabled(): boolean {
@@ -486,13 +488,13 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
             let query = includeInactiveConsignors
                 ? supabase
                     .from('items')
-                    .select('quantity, price')
+                    .select('quantity, price, pack_of_item_id')
                     .order('updated_at', { ascending: false })
                     .order('id', { ascending: false })
                     .range(from, to)
                 : supabase
                     .from('items')
-                    .select('quantity, price, consignor:consignors!inner(id, is_active)')
+                    .select('quantity, price, pack_of_item_id, consignor:consignors!inner(id, is_active)')
                     .eq('consignor.is_active', true)
                     .order('updated_at', { ascending: false })
                     .order('id', { ascending: false })
@@ -520,7 +522,8 @@ export function useInventory(consignorIdOrOptions?: string | UseInventoryOptions
         const rows = batches.flat();
         return rows.reduce(
             (summary, item) => {
-                const quantity = Number(item.quantity || 0);
+                // A pack's units are its single's units, already counted there: it is an item but adds no stock.
+                const quantity = countsTowardStock(item) ? Number(item.quantity || 0) : 0;
                 const price = Number(item.price || 0);
                 return {
                     totalItems: summary.totalItems + 1,
