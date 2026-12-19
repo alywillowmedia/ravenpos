@@ -595,3 +595,45 @@ function checkSql(sql: string): void {
         expect(hasWord(BASE_SCHEMA + '\n' + MIGRATIONS, word), `SQL name ${word} not found in the base schema or the migrations`).toBe(true);
     }
 }
+
+// docs/SHOPIFY_PACKS.md: the packs section, kept in its own file until the December 12 edits to SHOPIFY_SYNC.md are merged.
+describe('docs/SHOPIFY_PACKS.md names', () => {
+    const PACKS_DOC = readFileSync(join(ROOT, 'docs', 'SHOPIFY_PACKS.md'), 'utf8');
+    const packsProse = PACKS_DOC.replace(/```[a-z]*\n[\s\S]*?```/g, '\n');
+    const packsTokens = [...packsProse.matchAll(/`([^`\n]+)`/g)].map((m) => m[1].trim());
+
+    it('uses the names the feature is built on, and each exists in a migration', () => {
+        for (const name of ['shopify_sync_packs', 'resolve_stock_target', 'pack_unsupported', 'pack_of_item_id', 'pack_size', 'pack_unsupported_reason', 'pack_active_single']) {
+            expect(PACKS_DOC.includes(name), `${name} not in the packs doc`).toBe(true);
+            expect(hasWord(MIGRATIONS, name), `${name} not in the migrations`).toBe(true);
+        }
+    });
+
+    it('names the three unsupported reasons the code can produce', () => {
+        for (const reason of ['single_not_synced', 'multi_component', 'invalid_component']) {
+            expect(PACKS_DOC.includes(`\`${reason}\``), `${reason} not in the packs doc`).toBe(true);
+            expect(MIGRATIONS.includes(`'${reason}'`), `${reason} not in the migrations`).toBe(true);
+        }
+    });
+
+    it('every button, notice and label it quotes exists in src/', () => {
+        for (const label of ['Check pending pack changes', 'Counted from', 'Adjust by', 'Shopify bundles RavenPOS', 'This is a pack; turn sync on for its single first', 'A Shopify bundle could not be set up as a pack']) {
+            expect(SRC.includes(label), `"${label}" not found in src/`).toBe(true);
+            expect(PACKS_DOC.includes(label), `"${label}" not in the packs doc`).toBe(true);
+        }
+        expect(SRC.includes('Shopify is not tracking this pack'), 'tracking notice').toBe(true);
+        expect(PACKS_DOC.includes('Shopify is not tracking this pack'), 'tracking notice in doc').toBe(true);
+    });
+
+    it('every backticked file, function and snake_case name exists', () => {
+        for (const token of packsTokens) {
+            if (/\s/.test(token) || token === 'variant_missing') continue;
+            if (token.includes('/')) {
+                expect(existsSync(join(ROOT, token)), `path ${token}`).toBe(true);
+            } else if (/^[a-z]+(_[a-z]+)+$/.test(token)) {
+                expect(hasWord(ALL_CODE, token), `name ${token}`).toBe(true);
+            }
+        }
+        expect(hasWord(ALL_CODE, 'variant_missing')).toBe(true);
+    });
+});

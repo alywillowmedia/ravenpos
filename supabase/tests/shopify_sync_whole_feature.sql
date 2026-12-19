@@ -918,6 +918,66 @@ SELECT is((SELECT quantity FROM public.items WHERE id = :'real_pos'), :real_pos_
 SELECT * FROM wf_proof.check_phase('phase 13f/g (old behaviour and the mixed sale, rolled back)', 2, 3);
 
 -- ===========================================================================
+-- PHASE 13h: a pack, end to end. A synced item becomes a pack of 12 through shopify_sync_packs (real run),
+-- sells 2 through create_pos_sale_with_items, and is refunded through adjust_synced_item_quantity with
+-- reason refund_restock (the path the refund screen uses). Rolled back.
+-- ===========================================================================
+SAVEPOINT n13h;
+SELECT (SELECT item_id FROM wf_proof.levels WHERE rn = 30) AS single_id,
+       (SELECT item_id FROM wf_proof.levels WHERE rn = 31) AS pack_id \gset
+SELECT shopify_inventory_item_id AS single_inv FROM public.items WHERE id = :'single_id' \gset
+SELECT shopify_inventory_item_id AS pack_inv FROM public.items WHERE id = :'pack_id' \gset
+SELECT quantity AS single_before FROM public.items WHERE id = :'single_id' \gset
+SELECT count(*) AS single_rows_before FROM public.shopify_outbox WHERE item_id = :'single_id' \gset
+SELECT is((SELECT sync_enabled FROM public.items WHERE id = :'pack_id'), TRUE, '13h: the item that will become a pack is synced');
+
+SELECT wf_proof.become('service_role', NULL);
+SELECT public.shopify_sync_packs(
+  jsonb_build_array(jsonb_build_object('inventory_item_id', :'pack_inv', 'component_inventory_item_id', :'single_inv',
+                                       'pack_size', 12, 'multi_component', FALSE)), FALSE)->0->>'change' AS pack_change \gset
+RESET ROLE;
+SELECT is(:'pack_change'::text, 'became_pack', '13h: shopify_sync_packs made the item a pack');
+SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'pack_id'), :'single_id'::uuid, '13h: the pack points at its single');
+SELECT is((SELECT pack_size FROM public.items WHERE id = :'pack_id'), 12, '13h: the pack size is 12');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'pack_id'), floor(:single_before::numeric / 12)::int,
+  '13h: the pack shows floor(single / 12)');
+
+SELECT wf_proof.become('authenticated', :'admin_user');
+SELECT (public.create_pos_sale_with_items(
+  '{"subtotal":200,"tax_amount":0,"total":200,"payment_method":"cash","cash_tendered":200}'::jsonb,
+  jsonb_build_array(
+    jsonb_build_object('item_id', :'pack_id', 'consignor_id', :'aly', 'sku', 'WF-PACK', 'name', 'wf pack of 12',
+                       'price', 100, 'quantity', 2, 'commission_split', 0.6)))).id AS pack_sale \gset
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'single_id'), :single_before::int - 24,
+  '13h: selling 2 packs took 24 (qty x size) off the single');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'pack_id'), floor((:single_before::numeric - 24) / 12)::int,
+  '13h: the pack shows the floor of the new single');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'single_id' AND delta = -24 AND reason = 'sale' AND status = 'pending'), 1,
+  '13h: exactly one change was queued for the single, of -24');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'pack_id' AND status <> 'voided'), 0,
+  '13h: nothing live was queued for the pack');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'single_id') - :single_rows_before::int, 1,
+  '13h: the sale added exactly one row for the single');
+
+SELECT wf_proof.become('authenticated', :'admin_user');
+SELECT public.adjust_synced_item_quantity(:'pack_id'::uuid, 2, 'refund_restock', gen_random_uuid()) AS refund_result \gset
+RESET ROLE;
+SELECT is((SELECT quantity FROM public.items WHERE id = :'single_id'), :single_before::int,
+  '13h: refunding the 2 packs put the 24 back on the single');
+SELECT is((SELECT quantity FROM public.items WHERE id = :'pack_id'), floor(:single_before::numeric / 12)::int,
+  '13h: the pack is back to the floor of the original single');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'single_id' AND delta = 24 AND reason = 'refund_restock' AND status = 'pending'), 1,
+  '13h: exactly one change of +24 was queued for the single');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE item_id = :'pack_id' AND status <> 'voided'), 0,
+  '13h: still nothing live for the pack after the refund');
+SELECT is((SELECT COALESCE(sum(delta), 0)::int FROM public.shopify_outbox
+           WHERE item_id = :'single_id' AND status = 'pending' AND reason IN ('sale', 'refund_restock')
+             AND delta IN (-24, 24)), 0, '13h: the queued changes for the single net to zero');
+ROLLBACK TO SAVEPOINT n13h;
+SELECT * FROM wf_proof.check_phase('phase 13h (a pack sold and refunded, rolled back)', 2, 3);
+
+-- ===========================================================================
 -- PHASE 14: restore the SETUP recovery point with "discard" ticked.
 -- ===========================================================================
 -- Before: a change is in flight, so the restore must refuse (admin procedure: pause, wait, restore).
