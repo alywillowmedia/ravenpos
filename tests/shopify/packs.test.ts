@@ -94,3 +94,15 @@ describe('parsePackStatus', () => {
         });
     });
 });
+
+describe('consignor report inventory sums', () => {
+    it('leaves a pack row out of units and value', async () => {
+        const { sumInventoryUnits, sumInventoryValue } = await import('../../src/lib/consignorReports');
+        const items = [
+            { price: 12.75, quantity: 30 },
+            { price: 153, quantity: 2, pack_of_item_id: 's' },
+        ] as never;
+        expect(sumInventoryUnits(items)).toBe(30);
+        expect(sumInventoryValue(items)).toBe(382.5);
+    });
+});

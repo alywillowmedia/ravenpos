@@ -1,3 +1,4 @@
+import { countsTowardStock } from '../../lib/packs';
 import { useState, useEffect, useMemo } from 'react';
 import { Header } from '../../components/layout/Header';
 import { Card, CardContent, CardHeader, CardTitle } from '../../components/ui/Card';
@@ -191,21 +192,21 @@ export function VendorDashboard() {
             setConsignor(consignorData);
 
             // Fetch active inventory stats in batches to avoid API row caps.
-            const itemQuantities: Array<{ quantity: number | null }> = [];
+            const itemQuantities: Array<{ quantity: number | null; pack_of_item_id?: string | null }> = [];
             let itemsOffset = 0;
             let hasMoreItems = consignorData?.is_active !== false;
 
             while (hasMoreItems) {
                 const { data: itemsBatch, error: itemsError } = await supabase
                     .from('items')
-                    .select('quantity')
+                    .select('quantity, pack_of_item_id')
                     .eq('consignor_id', consignorId)
                     .order('id', { ascending: true })
                     .range(itemsOffset, itemsOffset + DASHBOARD_FETCH_BATCH_SIZE - 1);
 
                 if (itemsError) throw itemsError;
 
-                const batch = (itemsBatch || []) as Array<{ quantity: number | null }>;
+                const batch = (itemsBatch || []) as Array<{ quantity: number | null; pack_of_item_id?: string | null }>;
                 itemQuantities.push(...batch);
 
                 if (batch.length < DASHBOARD_FETCH_BATCH_SIZE) {
@@ -216,7 +217,7 @@ export function VendorDashboard() {
             }
 
             const totalItems = itemQuantities.length;
-            const totalQuantity = itemQuantities.reduce((sum, i) => sum + Number(i.quantity || 0), 0);
+            const totalQuantity = itemQuantities.reduce((sum, i) => (countsTowardStock(i) ? sum + Number(i.quantity || 0) : sum), 0);
 
             // Fetch sold items in batches to keep all-time/monthly tallies accurate.
             const allSaleItems: Array<{

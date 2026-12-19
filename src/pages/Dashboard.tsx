@@ -1,3 +1,4 @@
+import { sumStock } from '../lib/packs';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Header } from '../components/layout/Header';
@@ -64,11 +65,9 @@ export function Dashboard() {
                 totalConsignors: consignors.length,
                 activeConsignors: consignors.filter(isConsignorCurrentlyActive).length,
                 totalItems: items.length,
-                totalQuantity: items.reduce((sum, item) => sum + item.quantity, 0),
-                totalInventoryValue: items.reduce(
-                    (sum, item) => sum + Number(item.price) * Number(item.quantity || 0),
-                    0
-                ),
+                // Packs are left out: their units are their single's, already counted there.
+                totalQuantity: sumStock(items).units,
+                totalInventoryValue: sumStock(items).value,
                 todaySalesCount: sales.length,
                 todaySalesTotal: sales.reduce((sum, sale) => sum + Number(sale.total), 0),
             });

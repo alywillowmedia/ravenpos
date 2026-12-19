@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
 import type { ShopifySync } from '../../../hooks/useShopifySync';
@@ -20,8 +20,14 @@ const UNSUPPORTED_WORDS: Record<string, string> = {
 export function PacksSection({ sync }: { sync: ShopifySync }) {
     const act = useSectionAction(sync);
     const { packs, unsupportedPacks } = sync.packStatus;
-    const paused = sync.status?.config?.sync_paused !== false;
+    const config = sync.status?.config ?? null;
+    const paused = config?.sync_paused !== false;
     const [pending, setPending] = useState<PackChange[] | null>(null);
+
+    // Once sync is running the list is no longer pending: the resume applied it.
+    useEffect(() => {
+        if (!paused) setPending(null);
+    }, [paused]);
 
     const checkPending = async () => {
         const { data } = await act.run('resume_preview', () => buildResumePreviewParams());
@@ -36,13 +42,14 @@ export function PacksSection({ sync }: { sync: ShopifySync }) {
             title="Packs"
             description="A pack is a Shopify bundle of a single item, like a set of 12. It has no count of its own: selling or adjusting a pack changes its single, and the pack count follows."
             actions={
-                paused ? (
+                config && paused ? (
                     <Button variant="secondary" size="sm" onClick={() => void checkPending()} disabled={act.anyBusy} isLoading={act.pending === 'resume_preview'}>
                         Check pending pack changes
                     </Button>
                 ) : null
             }
         >
+            {config && paused && <p className="mb-3 text-sm text-[var(--color-muted)]">Resuming sync also applies any pending pack changes. Check them first.</p>}
             {packs.length === 0 ? (
                 <p className="text-sm text-[var(--color-muted)]">No packs are set up.</p>
             ) : (
@@ -77,7 +84,7 @@ export function PacksSection({ sync }: { sync: ShopifySync }) {
                 </div>
             )}
 
-            {pending !== null && (
+            {paused && pending !== null && (
                 <div className="mt-4">
                     <p className="text-sm font-medium text-[var(--color-foreground)]">Pending pack changes</p>
                     {pending.length === 0 ? (

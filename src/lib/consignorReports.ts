@@ -1,3 +1,4 @@
+import { countsTowardStock, sumStock } from './packs';
 import { calculateStripeTerminalProcessingFee } from './cardFees';
 import { getConsignorDisplayName, getConsignorPayToName } from './consignors';
 import { isConsignorScheduled } from './consignorStatus';
@@ -392,12 +393,13 @@ function addToMapArray<T>(map: Map<string, T[]>, key: string, value: T) {
     map.set(key, existing);
 }
 
-function sumInventoryValue(items: Item[]): number {
-    return items.reduce((sum, item) => sum + (Number(item.price) * Number(item.quantity || 0)), 0);
+// Packs are left out of both sums: their units are their single's, already counted on the single.
+export function sumInventoryValue(items: Item[]): number {
+    return sumStock(items).value;
 }
 
-function sumInventoryUnits(items: Item[]): number {
-    return items.reduce((sum, item) => sum + Number(item.quantity || 0), 0);
+export function sumInventoryUnits(items: Item[]): number {
+    return sumStock(items).units;
 }
 
 function emptyTotals(): ConsignorReportTotals {
@@ -1676,7 +1678,8 @@ export async function buildConsignorDetailCsvRows(
                 Number(item.quantity || 0),
                 Number(item.qty_unlabeled || 0),
                 Number(item.price || 0).toFixed(2),
-                roundCurrency(Number(item.price || 0) * Number(item.quantity || 0)).toFixed(2),
+                // A pack row shows 0.00 so the column still adds up to the total above.
+                roundCurrency(countsTowardStock(item) ? Number(item.price || 0) * Number(item.quantity || 0) : 0).toFixed(2),
                 item.is_listed ? 'Yes' : 'No',
                 item.show_in_public_browse ? 'Yes' : 'No',
                 new Date(item.created_at).toLocaleDateString(),
