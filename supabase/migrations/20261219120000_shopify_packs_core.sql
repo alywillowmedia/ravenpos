@@ -5,6 +5,13 @@
 --   3. items_pack_refresh (AFTER): keeps each pack's count at floor(single / size).
 --   4. items_pack_guard (BEFORE): refuses every other write to a pack's count.
 --   5. The queue trigger, apply and reconcile candidates skip packs; alert kind pack_unsupported.
+--
+-- Adding the columns, the check and the triggers each need a short exclusive lock on items.
+-- Rather than queue behind a long transaction (and hold up every register and public page
+-- meanwhile), give up after five seconds: the whole file then fails with nothing applied,
+-- and can simply be run again.
+
+SET lock_timeout = '5s';
 
 -- ---------------------------------------------------------------------------
 -- 1. Columns.
@@ -13,9 +20,29 @@ ALTER TABLE public.items ADD COLUMN IF NOT EXISTS pack_of_item_id uuid REFERENCE
 ALTER TABLE public.items ADD COLUMN IF NOT EXISTS pack_size integer;
 ALTER TABLE public.items ADD COLUMN IF NOT EXISTS pack_unsupported_reason text;
 
-ALTER TABLE public.items DROP CONSTRAINT IF EXISTS items_pack_details_together;
-ALTER TABLE public.items ADD CONSTRAINT items_pack_details_together
-  CHECK ((pack_of_item_id IS NULL) = (pack_size IS NULL) AND (pack_size IS NULL OR pack_size >= 1));
+-- The check is added NOT VALID and then validated, and only when missing (or not yet validated),
+-- so a re-run takes no further lock for it. When the file runs as one transaction (as a deploy does),
+-- the lock taken by ADD COLUMN above is held until the end either way; the new columns are NULL on
+-- every existing row, so the validation scan is quick and always passes.
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.items'::regclass AND conname = 'items_pack_details_together'
+  ) THEN
+    ALTER TABLE public.items ADD CONSTRAINT items_pack_details_together
+      CHECK ((pack_of_item_id IS NULL) = (pack_size IS NULL) AND (pack_size IS NULL OR pack_size >= 1))
+      NOT VALID;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'public.items'::regclass AND conname = 'items_pack_details_together'
+      AND NOT convalidated
+  ) THEN
+    ALTER TABLE public.items VALIDATE CONSTRAINT items_pack_details_together;
+  END IF;
+END;
+$$;
 
 CREATE INDEX IF NOT EXISTS items_pack_of_item_id_idx
   ON public.items (pack_of_item_id) WHERE pack_of_item_id IS NOT NULL;
@@ -409,3 +436,5 @@ REVOKE ALL ON FUNCTION public.apply_shopify_inventory_level(text, integer, times
 REVOKE ALL ON FUNCTION public.shopify_reconcile_candidates(jsonb) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.apply_shopify_inventory_level(text, integer, timestamptz, text) TO service_role;
 GRANT EXECUTE ON FUNCTION public.shopify_reconcile_candidates(jsonb) TO service_role;
+
+RESET lock_timeout;
