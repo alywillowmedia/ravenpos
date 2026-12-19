@@ -55,10 +55,33 @@ CREATE TRIGGER items_pack_fields_guard
 REVOKE ALL ON FUNCTION public.items_pack_fields_guard() FROM PUBLIC, anon, authenticated;
 
 -- ---------------------------------------------------------------------------
--- 2. resolve_stock_target: a pack movement lands on its single as movement x size.
---    Only while the pack and its single are both synced and belong to the sync vendor.
+-- 2. One rule for "active pack": the pack AND its single are both synced and both belong to the
+--    sync vendor. pack_active_single returns the single's id for an active pack, else NULL.
+--    resolve_stock_target, items_pack_refresh and items_pack_guard all use it; an inactive pack
+--    is an ordinary item.
+--    resolve_stock_target: a pack movement lands on its single as movement x size.
 --    Callers lock the single first, then its packs in id order.
 -- ---------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.pack_active_single(p_pack_id uuid)
+RETURNS uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT s.id
+  FROM public.items p
+  JOIN public.items s ON s.id = p.pack_of_item_id
+  WHERE p.id = p_pack_id
+    AND p.sync_enabled IS TRUE
+    AND s.sync_enabled IS TRUE
+    AND p.consignor_id = public.shopify_sync_consignor_id()
+    AND s.consignor_id = public.shopify_sync_consignor_id();
+$$;
+
+REVOKE ALL ON FUNCTION public.pack_active_single(uuid) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.pack_active_single(uuid) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.resolve_stock_target(p_item_id uuid, p_quantity integer)
 RETURNS TABLE (target_item_id uuid, target_quantity integer)
 LANGUAGE sql
@@ -66,15 +89,9 @@ STABLE
 SECURITY DEFINER
 SET search_path = public
 AS $$
-  SELECT COALESCE(s.id, p.id),
-         CASE WHEN s.id IS NOT NULL THEN p_quantity * p.pack_size ELSE p_quantity END
+  SELECT COALESCE(public.pack_active_single(p.id), p.id),
+         CASE WHEN public.pack_active_single(p.id) IS NOT NULL THEN p_quantity * p.pack_size ELSE p_quantity END
   FROM public.items p
-  LEFT JOIN public.items s
-    ON s.id = p.pack_of_item_id
-   AND p.sync_enabled IS TRUE
-   AND s.sync_enabled IS TRUE
-   AND p.consignor_id = public.shopify_sync_consignor_id()
-   AND s.consignor_id = public.shopify_sync_consignor_id()
   WHERE p.id = p_item_id;
 $$;
 
@@ -100,8 +117,9 @@ BEGIN
     PERFORM set_config('ravenpos.pack_refresh', 'on', true);
     UPDATE public.items
     SET quantity = floor(COALESCE(NEW.quantity, 0)::numeric / pack_size)::integer
-    WHERE id IN (SELECT id FROM public.items WHERE pack_of_item_id = NEW.id ORDER BY id FOR UPDATE)
-      AND sync_enabled IS TRUE;
+    WHERE id IN (SELECT id FROM public.items
+                 WHERE pack_of_item_id = NEW.id AND public.pack_active_single(id) IS NOT NULL
+                 ORDER BY id FOR UPDATE);
     PERFORM set_config('ravenpos.pack_refresh', v_prev, true);
   END IF;
   RETURN NULL;
@@ -121,13 +139,25 @@ REVOKE ALL ON FUNCTION public.items_pack_refresh() FROM PUBLIC, anon, authentica
 CREATE OR REPLACE FUNCTION public.items_pack_guard()
 RETURNS trigger
 LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
 AS $$
+DECLARE
+  v_single uuid;
 BEGIN
-  IF OLD.pack_of_item_id IS NOT NULL
-     AND NEW.quantity IS DISTINCT FROM OLD.quantity
-     AND COALESCE(current_setting('ravenpos.pack_refresh', true), '') <> 'on' THEN
-    RAISE EXCEPTION 'Pack counts follow their single; adjust the single or sell the pack'
-      USING ERRCODE = 'P0001';
+  IF OLD.pack_of_item_id IS NOT NULL AND NEW.quantity IS DISTINCT FROM OLD.quantity THEN
+    v_single := public.pack_active_single(OLD.id);
+    IF v_single IS NOT NULL
+       AND COALESCE(current_setting('ravenpos.pack_refresh', true), '') <> 'on' THEN
+      -- A write marked as Shopify-originated (the snapshot restore) keeps the count derived.
+      IF COALESCE(current_setting('ravenpos.sync_origin', true), '') = 'shopify' THEN
+        SELECT floor(COALESCE(s.quantity, 0)::numeric / OLD.pack_size)::integer INTO NEW.quantity
+        FROM public.items s WHERE s.id = v_single;
+      ELSE
+        RAISE EXCEPTION 'Pack counts follow their single; adjust the single or sell the pack'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
   END IF;
   RETURN NEW;
 END;
@@ -149,6 +179,16 @@ ALTER TABLE public.shopify_sync_alerts
   CHECK (kind IN ('sync_paused', 'outbox_failed', 'outbox_needs_review',
                   'webhook_recreated', 'scope_check_failed', 'variant_missing',
                   'reconcile_failed', 'sync_stalled', 'pack_unsupported'));
+
+-- ---------------------------------------------------------------------------
+-- 5a2. Webhook outcomes: the list from 20261210124000_shopify_webhook_event_outcomes.sql plus 'pack'.
+-- ---------------------------------------------------------------------------
+ALTER TABLE public.shopify_webhook_events DROP CONSTRAINT IF EXISTS shopify_webhook_events_outcome_check;
+ALTER TABLE public.shopify_webhook_events
+  ADD CONSTRAINT shopify_webhook_events_outcome_check
+  CHECK (outcome IN ('received', 'applied', 'stale', 'deferred', 'wrong_location',
+                     'unknown_item', 'not_enabled', 'paused', 'untracked',
+                     'ignored_topic', 'bad_payload', 'error', 'pack'));
 
 -- ---------------------------------------------------------------------------
 -- 5b. Queue trigger. Latest definition: 20261210130000_shopify_adjust_request_id.sql; the only
