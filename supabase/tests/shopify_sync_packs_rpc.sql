@@ -53,9 +53,12 @@ SELECT is((SELECT count(*)::int FROM public.shopify_outbox WHERE status = 'voide
 SELECT is((SELECT count(*)::int FROM public.sync_log WHERE direction = 'pack_change'), 0, 'dry run logs nothing');
 
 -- Real run equals the dry run.
+CREATE TEMP TABLE d1 AS SELECT public.shopify_sync_packs(
+  '[{"inventory_item_id":"inv-D","component_inventory_item_id":"inv-S","pack_size":12,"multi_component":false}]', true) AS j;
 CREATE TEMP TABLE r1 AS SELECT public.shopify_sync_packs(
   '[{"inventory_item_id":"inv-D","component_inventory_item_id":"inv-S","pack_size":12,"multi_component":false}]', false) AS j;
 SELECT is((SELECT j->0->>'change' FROM r1), 'became_pack', 'real run: became_pack');
+SELECT is((SELECT j FROM r1), (SELECT j FROM d1), 'real run returns exactly the dry-run list');
 SELECT is((SELECT (j->0->>'voided_rows')::int FROM r1), 2, 'voided_rows is 2');
 SELECT is((SELECT (j->0->>'new_quantity')::int FROM r1), 2, 'reports new quantity 2');
 SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'item_d'), :'item_s'::uuid, 'D is a pack of S');
@@ -139,12 +142,36 @@ SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'item_d'), NULL,
 SELECT is((SELECT pack_size FROM public.items WHERE id = :'item_d'), NULL, 'size cleared');
 SELECT is((SELECT quantity FROM public.items WHERE id = :'item_d'), 10, 'quantity unchanged');
 
--- Single loses sync: cleared_not_synced.
+-- Single loses sync: X (still a bundle in Shopify) becomes unsupported, never ordinary.
+INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, status)
+  VALUES (:'item_x', 'inv-X', -1, 'pending');
 UPDATE public.items SET sync_enabled = FALSE WHERE id = :'item_s';
 SELECT is(public.shopify_sync_packs(
     '[{"inventory_item_id":"inv-X","component_inventory_item_id":"inv-S","pack_size":3,"multi_component":false}]', false)->0->>'change',
-  'cleared_not_synced', 'single unsynced -> cleared_not_synced');
+  'unsupported', 'single unsynced -> unsupported');
 SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'item_x'), NULL, 'X pack columns cleared');
+SELECT is((SELECT pack_unsupported_reason FROM public.items WHERE id = :'item_x'), 'single_not_synced', 'X reason set');
+SELECT is((SELECT count(*)::int FROM public.shopify_outbox
+           WHERE item_id = :'item_x' AND status = 'voided' AND last_error = 'item became unsupported'),
+  1, 'pending row of the newly unsupported item voided');
+
+-- Ordinary synced item becoming unsupported voids its pending row and reports it.
+INSERT INTO public.shopify_outbox (item_id, shopify_inventory_item_id, delta, status)
+  VALUES (:'item_t', 'inv-T', -1, 'pending');
+SELECT is(public.shopify_sync_packs(
+    '[{"inventory_item_id":"inv-T","component_inventory_item_id":null,"pack_size":null,"multi_component":true}]', false)->0->>'voided_rows',
+  '1', 'ordinary item -> unsupported reports voided_rows');
+SELECT is((SELECT last_error FROM public.shopify_outbox WHERE item_id = :'item_t' AND status = 'voided'),
+  'item became unsupported', 'voided with the unsupported reason');
+
+-- A pack whose OWN sync is off is cleared.
+SELECT set_config('ravenpos.pack_refresh', 'on', TRUE);
+UPDATE public.items SET sync_enabled = TRUE WHERE id = :'item_s';
+UPDATE public.items SET pack_of_item_id = :'item_s', pack_size = 2, sync_enabled = FALSE WHERE id = :'item_n';
+SELECT set_config('ravenpos.pack_refresh', '', TRUE);
+SELECT is((SELECT e->>'change' FROM jsonb_array_elements(public.shopify_sync_packs('[]', false)) e
+           WHERE e->>'item_id' = :'item_n'), 'cleared_not_synced', 'pack with own sync off is cleared');
+SELECT is((SELECT pack_of_item_id FROM public.items WHERE id = :'item_n'), NULL, 'N pack columns cleared');
 
 -- Client roles may not call it.
 SELECT set_config('request.jwt.claim.role', 'authenticated', TRUE);
